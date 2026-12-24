@@ -334,12 +334,15 @@ impl MainView {
         let speed = |name: &'static str, rpm: u16| {
             div()
                 .flex()
-                .items_baseline()
+                // Bottom-aligned, with line heights that put both text sizes on one baseline.
+                .items_end()
+                .line_height(px(18.0))
                 .gap_2()
                 .child(div().w(px(44.0)).text_color(theme.muted).child(name))
                 .child(
                     div()
                         .text_2xl()
+                        .line_height(px(24.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(if ready { rpm.to_string() } else { "–".into() }),
                 )

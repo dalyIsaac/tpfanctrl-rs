@@ -4,7 +4,7 @@ setlocal enabledelayedexpansion
 set "KITS=%ProgramFiles(x86)%\Windows Kits\10\Include"
 for /d %%d in ("%KITS%\*") do if exist "%%d\km\ntifs.h" set "INC=%%d"
 if not defined INC (
-    echo No Windows Driver Kit found in %KITS%
+    echo No Windows Driver Kit found in !KITS!
     exit /b 1
 )
 echo Using %INC%

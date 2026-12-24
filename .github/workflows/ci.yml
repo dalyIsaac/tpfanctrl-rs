@@ -79,13 +79,18 @@ jobs:
 
       - name: Run the app
         shell: pwsh
-        run: scripts/smoke-test.ps1 -Exe dist/tpfanctrl.exe -Screenshot screenshot.png
+        run: scripts/smoke-test.ps1 -Exe dist/tpfanctrl.exe -Screenshot light.png
+      - name: Run the app in dark mode
+        shell: pwsh
+        run: |
+          Set-ItemProperty HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize AppsUseLightTheme 0
+          scripts/smoke-test.ps1 -Exe dist/tpfanctrl.exe -Screenshot dark.png
 
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: screenshot
-          path: screenshot.png
+          name: screenshots
+          path: "*.png"
       - uses: actions/upload-artifact@v7
         with:
           name: tpfanctrl

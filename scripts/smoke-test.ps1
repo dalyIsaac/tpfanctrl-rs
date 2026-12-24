@@ -67,7 +67,7 @@ try {
     }
     else { Write-Host 'skipped: no Explorer, so no notification area' }
 
-    Start-Sleep 15                              # let the charts fill
+    Start-Sleep 25                              # let the charts fill
     if ($Screenshot) {
         [void][Native]::SetForegroundWindow($window)
         Start-Sleep 1
