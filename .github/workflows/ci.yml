@@ -159,7 +159,8 @@ jobs:
           name: tpfanctrl
           path: tpfanctrl
       - run: |
-          zip -r "tpfanctrl-$GITHUB_REF_NAME.zip" tpfanctrl
+          # Without a top folder, as the README says to extract it to a folder for the program.
+          (cd tpfanctrl && zip -r "../tpfanctrl-$GITHUB_REF_NAME.zip" .)
           gh release create "$GITHUB_REF_NAME" "tpfanctrl-$GITHUB_REF_NAME.zip" \
             --repo "$GITHUB_REPOSITORY" --generate-notes
         env:

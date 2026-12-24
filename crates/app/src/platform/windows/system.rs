@@ -125,7 +125,7 @@ pub fn claim_single_instance() -> bool {
     if !claimed && !tray::show_running_instance() {
         message(
             "TPFanControl is already running, possibly as a service or for another user. \
-             Please exit it first. To remove the service, run \"fancontrol.exe -u\" as administrator.",
+             Please exit it first. The README describes how to remove the service.",
         );
     }
     claimed

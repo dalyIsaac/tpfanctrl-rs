@@ -177,13 +177,15 @@ impl<P: PortIo> EcBus<P> {
                 self.io.sleep_ms(10); // in case the EC is slow to show the change
             }
             let current = self.read(reg::FAN_SELECT)?;
+            if self.read(reg::FAN_SELECT)? != current {
+                continue; // one of them is wrong, and must not be written back
+            }
             if current & 1 == fan {
-                if self.read(reg::FAN_SELECT)? & 1 == fan {
-                    self.selected_fan = Some(fan);
-                    self.keeps_selection |= fan == 1;
-                    return Ok(());
-                }
-            } else if attempt < 3 {
+                self.selected_fan = Some(fan);
+                self.keeps_selection |= fan == 1;
+                return Ok(());
+            }
+            if attempt < 3 {
                 // Only bit 0 selects the fan; the rest is the firmware's.
                 self.write_raw(reg::FAN_SELECT, current & !1 | fan)?;
             }
@@ -223,6 +225,8 @@ impl<P: PortIo> EcBus<P> {
     fn restore_fan(&mut self, fan: u8) -> Result<bool, EcError> {
         self.write(reg::FAN_SELECT, fan)?;
         self.write(reg::FAN, FAN_BIOS)?;
+        // The EC may need time to act on it before the other fan is selected.
+        self.io.sleep_ms(100);
         Ok(self.read(reg::FAN)? & FAN_BIOS != 0 && self.selected_fan == Some(fan))
     }
 
@@ -497,6 +501,13 @@ mod tests {
         assert!(ec.io().writes.is_empty(), "nothing answered on these ports");
         ec.write(reg::FAN, 0).unwrap();
         assert_eq!(ec.io().writes, [(reg::FAN, 0)]);
+    }
+
+    #[test]
+    fn each_fan_gets_time_to_be_handed_back() {
+        let mut ec = EcBus::new(FakeEc::new(true, true));
+        ec.restore_bios().unwrap();
+        assert!(ec.io().slept_ms >= 200);
     }
 
     #[test]

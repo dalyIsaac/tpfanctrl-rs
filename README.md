@@ -34,9 +34,16 @@ To look around without a ThinkPad or the driver, run `tpfanctrl.exe --demo`.
 
 2. Extract the release to a folder that only administrators can write to, such as
    `C:\Program Files\tpfanctrl`. Keep the two `.bin` files next to `tpfanctrl.exe`.
-3. If you have used TPFanCtrl2, exit it and remove its startup shortcut, or its service with
-   `fancontrol.exe -u`; only one of the two can run. Copy your `TPFanControl.ini` to the new folder.
-   It takes effect at once, so consider setting `Active=1` in it for the first start.
+3. If you have used TPFanCtrl2, exit it and remove its startup shortcut; only one of the two can run.
+   If it runs as a service, remove that in a terminal opened as administrator, in its folder:
+
+   ```powershell
+   net stop TPFanControl
+   .\fancontrol.exe -u
+   ```
+
+   Copy your `TPFanControl.ini` to the folder with the new `tpfanctrl.exe`. It takes effect at once,
+   so consider setting `Active=1` in it for the first start.
 4. Start `tpfanctrl.exe`. It asks for administrator rights, which PawnIO requires. The release is not
    signed, so Windows may warn that the publisher is unknown. If there is no `TPFanControl.ini`, it
    creates one.
@@ -61,7 +68,8 @@ access to the ports of the EC.
 ## Using it
 
 `TPFanControl.ini`, next to the program, holds the settings and explains each of them. Use *Edit
-configuration*, then *Reload*. Changes to the window and process priority need a restart.
+configuration*, then *Reload*. `Active` only sets the mode for the next start. Changes to the window
+and process priority need a restart.
 
 | Option | |
 | --- | --- |
@@ -77,7 +85,7 @@ configuration*, then *Reload*. Changes to the window and process priority need a
 - `Log2File=1` writes the log to `TPFanControl.log`, next to the program.
 - If your ThinkPad is not recognised as one, use `--force`.
 - If TPFanControl is said to be running although you cannot see it, it may run as a service. Remove
-  that with `fancontrol.exe -u`.
+  that as described above. If it has been removed without stopping it, restart Windows.
 
 ### Differences from TPFanCtrl2
 
@@ -118,11 +126,12 @@ operates the real window and tray icon in demo mode. Pushing a tag like `v0.1.0`
 
 Beyond ordinary tests, there are two kinds of checks for the parts that matter for safety:
 
-- Proofs with [Kani](https://model-checking.github.io/kani/), which cover all inputs within the stated
-  bounds. For the EC protocol: only the two fan registers are ever written, the firmware's bits in
-  them are kept, and a fan at a level of ours is never taken for one the firmware controls, even if
-  port accesses fail or writes get lost. For curves of up to four levels: the fan is never slower than
-  a rising curve demands, and does not go back and forth at a constant temperature.
+- Proofs with [Kani](https://model-checking.github.io/kani/), which cover all inputs within the
+  stated bounds. For the EC protocol: only the two fan registers are ever written, the firmware's
+  bits in the one that selects a fan are kept, and a fan at a level of ours is never taken for one
+  the firmware controls, even if port accesses fail or writes get lost. For curves of up to four
+  levels from 0 to 7: the fan is never slower than a rising curve demands, and does not go back and
+  forth at a constant temperature.
 - Properties tested with [proptest](https://proptest-rs.github.io/proptest/): random sequences of
   temperatures, commands, EC faults and watchdog crashes against a simulated EC with two fans. The
   fan must never be left without someone to hand it back, and must recover once the faults end.

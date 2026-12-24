@@ -594,7 +594,7 @@ impl<E: Ec> Engine<E> {
 
     fn read_sample(&mut self) -> Result<Sample, EcFailure> {
         self.locked(|engine| {
-            let mut error = EcFailure("readings are inconsistent".into());
+            let mut error = EcFailure(String::new());
             for attempt in 0..3 {
                 if attempt > 0 {
                     engine.ec.sleep_ms(200);
@@ -604,16 +604,33 @@ impl<E: Ec> Engine<E> {
                     .read_once()
                     .and_then(|first| Ok((first, engine.read_once()?)));
                 match pair {
-                    Ok((first, second)) if agree(&first, &second) => {
-                        engine.note_second_speed(first.rpm[1], second.rpm[1]);
-                        return Ok(second);
-                    }
-                    Ok(_) => {}
+                    Ok((first, second)) => match engine.disagreement(&first, &second) {
+                        None => {
+                            engine.note_second_speed(first.rpm[1], second.rpm[1]);
+                            return Ok(second);
+                        }
+                        Some(register) => {
+                            error = EcFailure(format!(
+                                "readings of register {register:#04x} are inconsistent"
+                            ));
+                        }
+                    },
                     Err(e) => error = e,
                 }
             }
             Err(error)
         })
+    }
+
+    /// The first register for which two readings differ too much. Ignored sensors do not count, as
+    /// they may not be temperatures at all.
+    fn disagreement(&self, a: &Sample, b: &Sample) -> Option<u8> {
+        if a.fan_ctrl != b.fan_ctrl {
+            return Some(reg::FAN);
+        }
+        (0..SENSOR_COUNT)
+            .find(|&i| !self.config.is_ignored(i) && a.temps[i].abs_diff(b.temps[i]) > 10)
+            .map(sensor_register)
     }
 
     fn read_once(&mut self) -> Result<Sample, EcFailure> {
@@ -719,14 +736,6 @@ fn sensor_register(index: usize) -> u8 {
         0..8 => reg::TEMP0 + index as u8,
         _ => reg::TEMP1 + (index - 8) as u8,
     }
-}
-
-fn agree(a: &Sample, b: &Sample) -> bool {
-    a.fan_ctrl == b.fan_ctrl
-        && a.temps
-            .iter()
-            .zip(&b.temps)
-            .all(|(&a, &b)| a.abs_diff(b) <= 10)
 }
 
 fn start_mode(config: &Config) -> Mode {
@@ -971,6 +980,18 @@ mod tests {
         e.handle(Command::Suspend { suspended: false });
         assert_eq!(tick_at(&mut e, 65), [3, 3]);
         assert_eq!(e.snapshot().mode, Mode::Smart);
+    }
+
+    #[test]
+    fn ignored_sensors_may_contain_anything() {
+        for (config, usable) in [("IgnoreSensors=cpu", true), ("", false)] {
+            let mut e = engine(65, config);
+            e.ec().glitches = [10, 90].repeat(3).into();
+            e.tick();
+            assert_eq!(e.snapshot().read_errors == 0, usable);
+            let log = e.take_log().concat();
+            assert_eq!(log.contains("register 0x78"), !usable, "{log}");
+        }
     }
 
     #[test]

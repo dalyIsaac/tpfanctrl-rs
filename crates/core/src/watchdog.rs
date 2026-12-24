@@ -766,6 +766,29 @@ mod tests {
     }
 
     #[test]
+    fn a_wrong_byte_does_not_change_the_firmwares_bits() {
+        let select = |garbled| {
+            let (mut ec, world) = setup();
+            {
+                let mut world = world.lock().unwrap();
+                world.selected = 0xA4;
+                world.garbled = garbled;
+            }
+            for fan in [1, 0, 1] {
+                ec.write(reg::FAN_SELECT, fan).unwrap();
+            }
+            let world = world.lock().unwrap();
+            assert_eq!(world.selected, 0xA5, "{garbled:?}");
+            world.accesses
+        };
+        for access in 1..=select(None) {
+            for bits in [1, 0x54, 0xFF] {
+                select(Some((access, bits)));
+            }
+        }
+    }
+
+    #[test]
     fn failing_to_hand_back_is_shown_when_only_monitoring() {
         let (mut e, world) = engine("");
         assert_eq!(tick_at(&mut e, &world, 45), [0, 0]);
