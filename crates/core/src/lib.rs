@@ -4,6 +4,7 @@
 
 pub mod config;
 pub mod csv;
+pub mod curve;
 pub mod engine;
 pub mod icon;
 pub mod sim;

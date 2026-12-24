@@ -71,6 +71,14 @@ access to the ports of the EC.
 configuration*, then *Reload*. `Active` only sets the mode for the next start. Changes to the window
 and process priority need a restart.
 
+*Edit*, next to the curve in the window, changes the fan curve of the profile shown. Drag the steps,
+or select one with Tab or Page Up and Page Down and move it with the arrow keys. Double-click the
+chart, or use *Add step*, to add one; Delete removes the selected one. *Later when heating* and
+*Later when cooling* are `hystUp` and `hystDown`. The window warns of curves that may let the laptop
+get too hot, but only you can decide. *Save* takes effect at once and only changes the `Level` lines
+of that profile in `TPFanControl.ini`; until then, the fan follows the old curve. *Cancel* or Escape
+discards the changes.
+
 | Option | |
 | --- | --- |
 | `--demo` | Simulated laptop |

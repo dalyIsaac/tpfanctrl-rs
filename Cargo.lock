@@ -5452,6 +5452,7 @@ dependencies = [
  "futures-util",
  "gpui",
  "gpui_platform",
+ "proptest",
  "raw-window-handle",
  "tpfan-core",
  "tpfan-ec",

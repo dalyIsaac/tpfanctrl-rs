@@ -1,11 +1,13 @@
 //! The main window.
 
 mod chart;
+mod editor;
 mod theme;
 
 use std::cell::Cell;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::mpsc::{Sender, sync_channel};
 use std::time::Duration;
 
@@ -22,6 +24,7 @@ use tpfan_core::{Command, Mode, SensorReading, tray};
 use crate::controller::{Msg, Update};
 use crate::platform;
 use chart::History;
+use editor::Editor;
 use theme::Theme;
 
 const LOG_LINES: usize = 200;
@@ -138,6 +141,9 @@ struct MainView {
     /// Horizontal mouse position over the history chart, as a fraction.
     hover: Option<f32>,
     plot: Rc<Cell<Bounds<Pixels>>>,
+    editor: Option<Editor>,
+    /// The focus returns there after editing.
+    edit_button: FocusHandle,
 }
 
 impl MainView {
@@ -164,6 +170,8 @@ impl MainView {
             log_scroll: ScrollHandle::new(),
             hover: None,
             plot: Rc::default(),
+            editor: None,
+            edit_button: cx.focus_handle().tab_index(0).tab_stop(true),
         }
     }
 
@@ -179,6 +187,7 @@ impl MainView {
             self.log_scroll.scroll_to_bottom();
         }
         self.current = Some(update);
+        self.follow_config(cx);
         cx.notify();
     }
 
@@ -212,8 +221,11 @@ impl MainView {
                     .on_click(cx.listener(|this, _, _, _| this.send(Msg::ReloadConfig))),
             )
             .child(
-                button("exit", "Exit", theme)
-                    .on_click(cx.listener(|this, _, _, _| this.send(Msg::Shutdown(None)))),
+                button("exit", "Exit", theme).on_click(cx.listener(|this, _, _, cx| {
+                    if this.confirm_exit(cx) {
+                        this.send(Msg::Shutdown(None));
+                    }
+                })),
             )
     }
 
@@ -416,7 +428,13 @@ impl MainView {
             };
             (label, Command::SetManual(level), manual_level == level)
         });
-        let hint = snapshot.map_or("", tray::explanation);
+        let hint = match snapshot {
+            // The curve below is a draft.
+            Some(s) if self.editor.is_some() && mode == Some(Mode::Smart) && enabled && !s.held => {
+                "The fan follows the saved curve."
+            }
+            snapshot => snapshot.map_or("", tray::explanation),
+        };
 
         div()
             .flex()
@@ -513,21 +531,22 @@ impl MainView {
             )
     }
 
-    fn curve_card(&self, theme: Theme) -> impl IntoElement {
+    fn curve_card(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
         let current = self.current.as_ref();
         let profile = current.and_then(|u| u.config.profiles.get(u.snapshot.profile));
         let unit = current.map(|u| u.snapshot.unit).unwrap_or_default();
         let temp = current.and_then(|u| u.snapshot.max_temp);
         let name = profile.map_or("", |p| &p.name);
         let content = profile.map(|profile| {
-            let (low, high) = chart::curve_range(&profile.levels);
+            let range = chart::curve_range(&profile.levels);
+            let (low, high) = range;
             let top = profile
                 .levels
                 .iter()
                 .map(|l| l.temp)
                 .next_back()
                 .unwrap_or(high);
-            let x = chart::curve_x(&profile.levels, top);
+            let x = chart::curve_x(range, top);
             div()
                 .flex_1()
                 .flex()
@@ -548,8 +567,11 @@ impl MainView {
                         .flex_col()
                         .child(div().flex_1().child(chart::curve_chart(
                             &profile.levels,
+                            range,
                             temp,
+                            3,
                             theme,
+                            |_, _| {},
                         )))
                         .child(
                             div()
@@ -574,18 +596,36 @@ impl MainView {
             None => format!("Curve: {name}"),
         };
         card(theme)
+            .debug_selector(|| "curve".into())
             .flex_1()
             .min_w_0()
             .flex()
             .flex_col()
             .gap_3()
-            .child(caption_text(theme, caption))
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(caption_text(theme, caption).flex_1().min_w_0())
+                    .children(profile.map(|_| {
+                        button("edit-curve", "Edit", theme)
+                            .debug_selector(|| "Edit curve".into())
+                            .track_focus(&self.edit_button)
+                            // The caption stays in line with the one of the sensors.
+                            .my(px(-8.0))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.edit_curve(window, cx);
+                            }))
+                    })),
+            )
             .children(content)
     }
 
-    fn log_card(&self, theme: Theme) -> impl IntoElement {
+    fn log_card(&self, theme: Theme) -> Div {
         card(theme)
-            .h(px(130.0))
+            .debug_selector(|| "log".into())
             .flex_none()
             .flex()
             .flex_col()
@@ -607,16 +647,25 @@ impl MainView {
 impl Render for MainView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::new(window.appearance());
+        let height = window.viewport_size().height;
+        // On a small screen there is no space for everything.
+        let short = height < px(480.0);
+        let small = height < px(640.0);
+        let compact = short || small && self.editor.is_some();
+        self.select_focused_step(window);
         div()
             .track_focus(&self.focus)
-            .on_key_down(|event: &KeyDownEvent, window, cx| {
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if this.editor_key(event, window, cx) {
+                    return;
+                }
                 let stroke = &event.keystroke;
                 if stroke.key == "tab" && stroke.modifiers.shift {
                     window.focus_prev(cx);
                 } else if stroke.key == "tab" {
                     window.focus_next(cx);
                 }
-            })
+            }))
             .size_full()
             .flex()
             .flex_col()
@@ -628,26 +677,36 @@ impl Render for MainView {
             .when(cfg!(windows), |view| view.font_family("Segoe UI"))
             .child(self.header(theme, cx))
             .children(self.fault_banner(theme, cx))
-            .child(
-                div()
-                    .h(px(170.0))
-                    .flex_none()
-                    .flex()
-                    .gap_3()
-                    .child(self.temperature_card(theme, cx))
-                    .child(self.fan_card(theme)),
-            )
+            .map(|view| {
+                if compact {
+                    return view.child(self.live_values(theme));
+                }
+                view.child(
+                    div()
+                        .h(px(170.0))
+                        .flex_none()
+                        .flex()
+                        .gap_3()
+                        .child(self.temperature_card(theme, cx))
+                        .child(self.fan_card(theme)),
+                )
+            })
             .child(self.mode_controls(theme, cx))
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .gap_3()
-                    .child(self.sensors_card(theme))
-                    .child(self.curve_card(theme)),
-            )
-            .child(self.log_card(theme))
+            .children(self.editor_card(compact, theme, cx))
+            .when(self.editor.is_none(), |view| {
+                view.child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .flex()
+                        .gap_3()
+                        .child(self.sensors_card(theme))
+                        .child(self.curve_card(theme, cx)),
+                )
+                .when(!short, |view| {
+                    view.child(self.log_card(theme).h(px(if small { 90.0 } else { 130.0 })))
+                })
+            })
     }
 }
 
@@ -683,6 +742,15 @@ fn axis(theme: Theme) -> Div {
 }
 
 fn button(id: impl Into<ElementId>, label: &'static str, theme: Theme) -> Stateful<Div> {
+    plain_button(id, label, theme)
+        .cursor_pointer()
+        .hover(|s| s.bg(theme.hover))
+        .tab_index(0)
+        .focus_visible(|s| s.border_color(theme.accent))
+}
+
+/// Does not show that it can be used.
+fn plain_button(id: impl Into<ElementId>, label: &'static str, theme: Theme) -> Stateful<Div> {
     div()
         .id(id)
         .debug_selector(move || label.into())
@@ -693,10 +761,6 @@ fn button(id: impl Into<ElementId>, label: &'static str, theme: Theme) -> Statef
         .border_1()
         .border_color(theme.border)
         .bg(theme.card)
-        .cursor_pointer()
-        .hover(|s| s.bg(theme.hover))
-        .tab_index(0)
-        .focus_visible(|s| s.border_color(theme.accent))
         .child(label)
 }
 
@@ -753,12 +817,11 @@ fn duration(seconds: usize) -> String {
 mod tests {
     use super::*;
     use gpui::{KeyUpEvent, Keystroke, Modifiers, TestAppContext, VisualTestContext, WindowHandle};
-    use std::sync::Arc;
     use std::sync::mpsc::{Receiver, channel};
     use tpfan_core::sim::SimEc;
     use tpfan_core::{Config, Engine, Snapshot};
 
-    fn update_with(config: &str) -> Update {
+    pub(super) fn update_with(config: &str) -> Update {
         let (config, _) = Config::parse(config);
         let mut engine = Engine::new(SimEc::default(), config.clone());
         engine.tick();
@@ -770,7 +833,7 @@ mod tests {
         }
     }
 
-    fn open(
+    pub(super) fn open(
         cx: &mut TestAppContext,
         update: Update,
     ) -> (WindowHandle<MainView>, Receiver<Msg>, VisualTestContext) {
@@ -786,7 +849,7 @@ mod tests {
         (window, receive, visual)
     }
 
-    fn click(cx: &mut VisualTestContext, selector: &'static str) {
+    pub(super) fn click(cx: &mut VisualTestContext, selector: &'static str) {
         let bounds = cx
             .debug_bounds(selector)
             .unwrap_or_else(|| panic!("{selector} is not shown"));
@@ -863,7 +926,7 @@ mod tests {
         assert!(matches!(messages.try_recv(), Ok(Msg::Shutdown(None))));
     }
 
-    fn press(cx: &mut VisualTestContext, keys: &'static str) {
+    pub(super) fn press(cx: &mut VisualTestContext, keys: &'static str) {
         for key in keys.split(' ') {
             cx.simulate_keystrokes(key);
             let keystroke = Keystroke::parse(key).unwrap();
@@ -896,6 +959,26 @@ mod tests {
         visual.run_until_parked();
         press(&mut visual, "tab tab enter");
         assert!(matches!(messages.try_recv(), Ok(Msg::ReloadConfig)));
+    }
+
+    #[gpui::test]
+    fn everything_fits_into_a_small_window(cx: &mut TestAppContext) {
+        let (_, _messages, mut cx) = open(cx, update_with(""));
+        assert!(cx.debug_bounds("log").is_some());
+        for height in [560.0, 400.0] {
+            let window = size(px(720.0), px(height));
+            cx.simulate_resize(window);
+            cx.run_until_parked();
+            let all = Bounds::new(gpui::Point::default(), window);
+            for part in ["Exit", "mode-BIOS", "Edit curve", "curve"] {
+                let bounds = cx.debug_bounds(part).unwrap();
+                assert!(bounds.is_contained_within(&all), "{part} at {height}");
+            }
+            assert!(cx.debug_bounds("curve").unwrap().size.height > px(100.0));
+        }
+        assert!(cx.debug_bounds("log").is_none(), "nothing covers the curve");
+        click(&mut cx, "Edit curve");
+        assert!(cx.debug_bounds("editor").is_some());
     }
 
     #[gpui::test]

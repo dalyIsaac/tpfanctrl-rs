@@ -41,6 +41,7 @@ embed-resource = "3"
 
 [dev-dependencies]
 gpui = { version = "0.3", features = ["test-support"] }
+proptest.workspace = true
 
 [lints]
 workspace = true

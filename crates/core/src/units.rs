@@ -11,14 +11,14 @@ impl Unit {
     pub fn from_celsius(self, celsius: i32) -> i32 {
         match self {
             Unit::Celsius => celsius,
-            Unit::Fahrenheit => celsius * 9 / 5 + 32,
+            Unit::Fahrenheit => celsius.saturating_mul(9) / 5 + 32,
         }
     }
 
     pub fn to_celsius(self, value: i32) -> i32 {
         match self {
             Unit::Celsius => value,
-            Unit::Fahrenheit => (value - 32) * 5 / 9,
+            Unit::Fahrenheit => value.saturating_sub(32).saturating_mul(5) / 9,
         }
     }
 
@@ -26,7 +26,7 @@ impl Unit {
     pub fn delta_to_celsius(self, value: i32) -> i32 {
         match self {
             Unit::Celsius => value,
-            Unit::Fahrenheit => value * 5 / 9,
+            Unit::Fahrenheit => value.saturating_mul(5) / 9,
         }
     }
 
@@ -53,6 +53,15 @@ mod tests {
                 let back = unit.to_celsius(unit.from_celsius(temp));
                 assert!((temp - back).abs() <= 1, "{temp} {back}");
             }
+        }
+    }
+
+    #[test]
+    fn huge_values_do_not_overflow() {
+        for value in [i32::MIN, i32::MAX] {
+            let _ = Unit::Fahrenheit.format(value);
+            let _ = Unit::Fahrenheit.to_celsius(value);
+            let _ = Unit::Fahrenheit.delta_to_celsius(value);
         }
     }
 

@@ -1,7 +1,8 @@
 //! The thread that owns the EC. EC access takes tens to hundreds of milliseconds, so neither the
 //! UI nor the tray may do it themselves; both only send messages here.
 
-use std::fs::{self, OpenOptions};
+use std::ffi::OsString;
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -9,8 +10,10 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use tpfan_core::config::Config;
-use tpfan_core::{Command, Ec, Engine, Snapshot, csv};
+use futures_channel::oneshot;
+use tpfan_core::config::{Config, decode};
+use tpfan_core::smart::Level;
+use tpfan_core::{Command, Ec, Engine, Snapshot, csv, curve};
 
 use crate::platform;
 
@@ -29,10 +32,20 @@ pub enum Msg {
     /// Like `Command`, but reports when the fan has been set.
     Sync(Command, SyncSender<()>),
     ReloadConfig,
+    SaveCurve(SaveCurve),
     /// Try to open the EC again.
     Retry,
     /// Hand the fan back to the firmware and end the thread.
     Shutdown(Option<SyncSender<()>>),
+}
+
+pub struct SaveCurve {
+    pub profile: usize,
+    /// The curve that is to be replaced.
+    pub original: Vec<Level>,
+    pub levels: Vec<Level>,
+    /// Gets the configuration now in effect, or why nothing was changed.
+    pub reply: oneshot::Sender<Result<Arc<Config>, String>>,
 }
 
 #[derive(Clone, Debug)]
@@ -51,7 +64,7 @@ pub fn default_config() -> Config {
 /// Returns the configuration and notes for the log.
 pub fn load_config(path: &Path) -> Result<(Config, Vec<String>), String> {
     let text = match fs::read(path) {
-        Ok(bytes) => decode(bytes),
+        Ok(bytes) => decode(&bytes),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             // Leave a commented file for the user to edit.
             let note = match fs::write(path, DEFAULT_CONFIG) {
@@ -65,11 +78,42 @@ pub fn load_config(path: &Path) -> Result<(Config, Vec<String>), String> {
     Ok(Config::parse(&text))
 }
 
-/// Existing files are often in a legacy code page. Only labels can contain non-ASCII characters
-/// that matter, and Latin-1 covers most of those.
-fn decode(bytes: Vec<u8>) -> String {
-    String::from_utf8(bytes)
-        .unwrap_or_else(|e| e.into_bytes().into_iter().map(char::from).collect())
+/// Writes a changed curve to the file and returns the new contents.
+fn save_curve(path: &Path, request: &SaveCurve) -> Result<Vec<u8>, String> {
+    // Through a link, change the file itself instead of replacing the link.
+    let target = fs::canonicalize(path).unwrap_or_else(|_| path.into());
+    let old = fs::read(&target).map_err(|error| match error.kind() {
+        std::io::ErrorKind::NotFound => {
+            format!("{} does not exist. Reload creates it.", path.display())
+        }
+        _ => format!("Cannot read {}: {error}", path.display()),
+    })?;
+    let new = curve::save(&old, request.profile, &request.original, &request.levels)?;
+    replace_file(&target, &new)
+        .map_err(|error| format!("Cannot write {}: {error}", path.display()))?;
+    Ok(new)
+}
+
+/// Either succeeds or leaves the old file as it is, even if the system crashes meanwhile.
+fn replace_file(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    let permissions = fs::metadata(path)?.permissions();
+    if permissions.readonly() {
+        // Renaming could get around this, but somebody wants the file to stay as it is.
+        return Err(std::io::Error::other("the file is read-only"));
+    }
+    let mut temporary = OsString::from(path);
+    temporary.push(".tmp");
+    let write = || {
+        let mut file = File::create(&temporary)?;
+        file.write_all(contents)?;
+        file.set_permissions(permissions)?;
+        file.sync_all()?;
+        drop(file); // Windows does not rename open files
+        fs::rename(&temporary, path)
+    };
+    write().inspect_err(|_| {
+        let _ = fs::remove_file(&temporary);
+    })
 }
 
 pub struct Controller<O, P> {
@@ -191,19 +235,25 @@ where
                     // Asked for, so answer even if the error is the same.
                     Ok(Msg::Retry) => last_error = None,
                     Ok(Msg::ReloadConfig) => match load_config(&self.config_path) {
-                        Ok((config, warnings)) => {
-                            self.log.extend(warnings);
-                            self.config = config.clone();
-                            self.config_error = None;
-                            if let Some(engine) = &mut engine {
-                                engine.handle(Command::Reload(Box::new(config)));
-                            }
-                        }
+                        Ok(loaded) => self.apply(loaded, engine.as_mut()),
                         Err(error) => {
                             self.log.push(format!("{error}. Nothing changed."));
                             self.config_error = Some(error);
                         }
                     },
+                    Ok(Msg::SaveCurve(request)) => {
+                        let result = save_curve(&self.config_path, &request).map(|file| {
+                            self.apply(Config::parse(&decode(&file)), engine.as_mut());
+                            let profile = self.config.profiles.get(request.profile);
+                            let name = profile.map_or("", |p| &p.name);
+                            self.log.push(format!("Curve of {name} saved"));
+                            Arc::new(self.config.clone())
+                        });
+                        if let Err(error) = &result {
+                            self.log.push(format!("Curve not saved: {error}"));
+                        }
+                        let _ = request.reply.send(result);
+                    }
                     Ok(Msg::Command(command)) => {
                         if let Some(engine) = &mut engine {
                             engine.handle(command);
@@ -229,6 +279,21 @@ where
         }
         if let Some(ack) = shutdown_ack {
             let _ = ack.try_send(());
+        }
+    }
+
+    /// Puts a configuration that was just read into effect.
+    fn apply(
+        &mut self,
+        (config, warnings): (Config, Vec<String>),
+        engine: Option<&mut Engine<BoxedEc>>,
+    ) {
+        self.log.extend(warnings);
+        self.config = config.clone();
+        self.config_error = None;
+        if let Some(engine) = engine {
+            engine.handle(Command::Reload(Box::new(config)));
+            self.log.extend(engine.take_log());
         }
     }
 
@@ -514,9 +579,231 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    impl Fixture {
+        fn save(&self, original: &[Level], levels: &[Level]) -> Result<Arc<Config>, String> {
+            let (reply, result) = oneshot::channel();
+            self.send
+                .send(Msg::SaveCurve(SaveCurve {
+                    profile: 0,
+                    original: original.to_vec(),
+                    levels: levels.to_vec(),
+                    reply,
+                }))
+                .unwrap();
+            wait(result)
+        }
+
+        fn files(&self) -> Vec<String> {
+            let mut names: Vec<_> = fs::read_dir(&self.dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        }
+    }
+
+    fn wait<T>(mut receiver: oneshot::Receiver<T>) -> T {
+        let end = Instant::now() + TIMEOUT;
+        while Instant::now() < end {
+            if let Some(value) = receiver.try_recv().unwrap() {
+                return value;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        panic!("no answer");
+    }
+
+    const OLD: [Level; 1] = [Level::new(30, 1)];
+    const NEW: [Level; 1] = [Level::new(31, 5)];
+
     #[test]
-    fn decodes_legacy_files() {
-        assert_eq!(decode(b"K\xFChl".to_vec()), "Kühl");
-        assert_eq!(decode("Kühl".into()), "Kühl");
+    fn saves_a_curve_and_uses_it() {
+        let f = start("// Mein K\u{fc}hler\r\nCycle=60\r\nLevel=30 1\r\n", 0);
+        f.next();
+        assert_eq!(f.fan(), 1);
+        let config = f.save(&OLD, &NEW).unwrap();
+        assert_eq!(config.profiles[0].levels, NEW);
+        let update = f.next();
+        assert_eq!(update.config, config);
+        assert_eq!(update.snapshot.fan_ctrl, 5);
+        assert_eq!(f.fan(), 5);
+        let saved = "Curve of Smart 1 saved";
+        assert!(update.log.iter().any(|l| l.ends_with(saved)), "{update:?}");
+        let text = fs::read_to_string(f.dir.join("test.ini")).unwrap();
+        assert!(text.starts_with("// Mein K\u{fc}hler\r\nCycle=60\r\nLevel=31 5"));
+        assert_eq!(f.files(), ["test.ini"], "nothing is left behind");
+        f.stop();
+    }
+
+    #[test]
+    fn saving_keeps_a_legacy_encoding() {
+        let f = start("", 0);
+        f.next();
+        let path = f.dir.join("test.ini");
+        fs::write(
+            &path,
+            b"MenuLabelSM1=K\xFChl/\r\nCycle=60\r\nLevel=30 1\r\n",
+        )
+        .unwrap();
+        let config = f.save(&OLD, &NEW).unwrap();
+        assert_eq!(config.profiles[0].name, "K\u{fc}hl");
+        let update = f.next();
+        assert!(
+            update
+                .log
+                .iter()
+                .any(|l| l.contains("Curve of K\u{fc}hl saved"))
+        );
+        let bytes = fs::read(path).unwrap();
+        assert!(bytes.starts_with(b"MenuLabelSM1=K\xFChl/\r\nCycle=60\r\nLevel=31 5"));
+        f.stop();
+    }
+
+    #[test]
+    fn does_not_overwrite_a_curve_changed_in_the_file() {
+        let f = start("Cycle=60\nLevel=30 1\n", 0);
+        f.next();
+        let path = f.dir.join("test.ini");
+        fs::write(&path, "Cycle=60\nLevel=30 6\n").unwrap();
+        f.save(&OLD, &NEW).unwrap_err();
+        let update = f.next();
+        assert_eq!(update.config.profiles[0].levels, OLD, "nothing changes");
+        assert_eq!(f.fan(), 1);
+        assert!(update.log.iter().any(|l| l.contains("Curve not saved")));
+        assert_eq!(update.snapshot.fault, None);
+        assert_eq!(fs::read_to_string(path).unwrap(), "Cycle=60\nLevel=30 6\n");
+        assert_eq!(f.files(), ["test.ini"]);
+        f.stop();
+    }
+
+    #[test]
+    fn errors_while_saving_change_nothing() {
+        let f = start("Cycle=60\nLevel=30 1\n", 0);
+        f.next();
+        let path = f.dir.join("test.ini");
+        let old = fs::read(&path).unwrap();
+
+        let writable = fs::metadata(&path).unwrap().permissions();
+        let mut read_only = writable.clone();
+        read_only.set_readonly(true);
+        fs::set_permissions(&path, read_only).unwrap();
+        let error = f.save(&OLD, &NEW).unwrap_err();
+        assert!(error.contains("read-only"), "{error}");
+        assert_eq!(f.next().config.profiles[0].levels, OLD);
+        assert_eq!(fs::read(&path).unwrap(), old);
+        fs::set_permissions(&path, writable).unwrap();
+
+        // The temporary file cannot be written.
+        let temporary = f.dir.join("test.ini.tmp");
+        fs::create_dir(&temporary).unwrap();
+        let error = f.save(&OLD, &NEW).unwrap_err();
+        assert!(error.starts_with("Cannot write"), "{error}");
+        assert_eq!(f.next().config.profiles[0].levels, OLD);
+        assert_eq!(fs::read(&path).unwrap(), old);
+        fs::remove_dir(&temporary).unwrap();
+
+        fs::remove_file(&path).unwrap();
+        let error = f.save(&OLD, &NEW).unwrap_err();
+        assert!(error.contains("does not exist"), "{error}");
+        assert_eq!(f.next().snapshot.fault, None);
+        assert_eq!(f.files(), [""; 0], "it is not created either");
+        assert_eq!(f.fan(), 1);
+
+        // Once the file is back, so is saving.
+        fs::write(&path, old).unwrap();
+        f.save(&OLD, &NEW).unwrap();
+        assert_eq!(f.next().snapshot.fan_ctrl, 5);
+        f.stop();
+    }
+
+    #[test]
+    fn a_failed_replacement_leaves_no_temporary_file() {
+        let dir = temp_dir();
+        // A folder cannot be replaced with a file.
+        let path = dir.join("folder");
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("file"), "").unwrap();
+        replace_file(&path, b"new").unwrap_err();
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn saves_without_a_driver() {
+        let f = start("Cycle=60\nLevel=30 1\n", 1);
+        assert!(f.next().disconnected);
+        f.save(&OLD, &NEW).unwrap();
+        // It tries to open the driver again, which works now.
+        let update = f.next();
+        assert_eq!(update.config.profiles[0].levels, NEW);
+        assert_eq!(update.snapshot.fan_ctrl, 5);
+        f.stop();
+    }
+
+    #[test]
+    fn saves_during_the_start_delay_and_when_only_monitoring() {
+        let dir = temp_dir();
+        let config_path = dir.join("test.ini");
+        fs::write(&config_path, "Active=0\nCycle=60\nLevel=30 1\n").unwrap();
+        for start_delay in [600, 0] {
+            let (send, messages) = channel();
+            let (reply, mut result) = oneshot::channel();
+            let loaded = load_config(&config_path).unwrap().0;
+            let mut levels = loaded.profiles[0].levels.clone();
+            levels[0].temp += 1;
+            send.send(Msg::SaveCurve(SaveCurve {
+                profile: 0,
+                original: loaded.profiles[0].levels.clone(),
+                levels: levels.clone(),
+                reply,
+            }))
+            .unwrap();
+            send.send(Msg::Shutdown(None)).unwrap();
+            Controller {
+                config_path: config_path.clone(),
+                log_dir: dir.clone(),
+                config: loaded,
+                config_error: None,
+                log: vec![],
+                start_delay: Duration::from_secs(start_delay),
+                open_ec: || {
+                    assert_eq!(start_delay, 0, "too early");
+                    Ok(Box::new(SimEc::default()) as BoxedEc)
+                },
+                publish: |_| {},
+            }
+            .run(messages);
+            let config = result.try_recv().unwrap().unwrap().unwrap();
+            assert_eq!(config.profiles[0].levels, levels);
+            assert_eq!(*config, load_config(&config_path).unwrap().0);
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saving_keeps_links_and_permissions() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = temp_dir();
+        let (file, link) = (dir.join("real.ini"), dir.join("link.ini"));
+        fs::write(&file, "Level=30 1\n").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o640)).unwrap();
+        symlink(&file, &link).unwrap();
+        let (reply, _result) = oneshot::channel();
+        let request = SaveCurve {
+            profile: 0,
+            original: OLD.to_vec(),
+            levels: NEW.to_vec(),
+            reply,
+        };
+        save_curve(&link, &request).unwrap();
+        assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert!(fs::read_to_string(&file).unwrap().contains("31 5"));
+        assert_eq!(
+            fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+        fs::remove_dir_all(dir).unwrap();
     }
 }

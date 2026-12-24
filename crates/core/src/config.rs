@@ -2,6 +2,7 @@
 
 use crate::smart::{BIOS, FULL_SPEED, Level};
 use crate::units::Unit;
+use std::ops::Range;
 
 pub const FILE_NAME: &str = "TPFanControl.ini";
 pub const SENSOR_COUNT: usize = 12;
@@ -11,7 +12,7 @@ const DEFAULT_SENSOR_NAMES: [&str; SENSOR_COUNT] = [
 ];
 
 /// At this lowest "Smart 1" temperature or above, the file is taken to be in °F.
-const FAHRENHEIT_THRESHOLD: i32 = 80;
+pub(crate) const FAHRENHEIT_THRESHOLD: i32 = 80;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SensorOffset {
@@ -91,6 +92,9 @@ pub struct Config {
     pub start_delay_secs: u64,
     pub hotkeys: Vec<Hotkey>,
     pub unit: Unit,
+    /// Whether `unit` depends on the lowest temperature of the first profile. It does not if that is
+    /// `Level2`, or if the file has an invalid `Level` before the valid ones.
+    pub curve_sets_unit: bool,
 }
 
 impl Default for Config {
@@ -132,6 +136,7 @@ impl Default for Config {
             start_delay_secs: 0,
             hotkeys: vec![],
             unit: Unit::Celsius,
+            curve_sets_unit: true,
         }
     }
 }
@@ -147,16 +152,12 @@ impl Config {
         let mut manual_exit = None;
         let mut icon_levels = None;
         let mut first_temp = None;
+        let mut first_temp_is_valid = true;
 
         for (index, line) in text.lines().enumerate() {
-            let line = line.trim_start_matches('\u{feff}').trim();
-            if line.is_empty() || line.starts_with(['/', '#', ';']) {
-                continue;
-            }
-            let Some((key, value)) = line.split_once('=') else {
+            let Some((key, value)) = key_and_value(line) else {
                 continue;
             };
-            let key = key.trim().to_ascii_lowercase();
             let mut warn =
                 |message: String| warnings.push(format!("Line {}: {message}", index + 1));
             let int = || leading_ints(value).first().copied().unwrap_or(0);
@@ -172,10 +173,12 @@ impl Config {
                 "manmodeexit" => manual_exit = Some(int()),
                 "cycle" => config.cycle_secs = unsigned().clamp(1, 60),
                 "level" | "level2" => {
+                    let level = parse_level(value);
                     if key == "level" && first_temp.is_none() {
                         first_temp = leading_ints(value).first().copied();
+                        first_temp_is_valid = first_temp.is_none() || level.is_ok();
                     }
-                    match parse_level(value) {
+                    match level {
                         Ok(level) => levels[usize::from(key == "level2")].push(level),
                         Err(message) => warn(message),
                     }
@@ -242,6 +245,7 @@ impl Config {
             config.unit = Unit::Fahrenheit;
         }
         let unit = config.unit;
+        config.curve_sets_unit = first_temp_is_valid && (!first.is_empty() || second.is_empty());
 
         let [first_label, second_label] = labels;
         for (name, mut levels) in [(first_label, first), (second_label, second)] {
@@ -249,9 +253,7 @@ impl Config {
                 continue;
             }
             for level in &mut levels {
-                level.temp = unit.to_celsius(level.temp);
-                level.hyst_up = unit.delta_to_celsius(level.hyst_up);
-                level.hyst_down = unit.delta_to_celsius(level.hyst_down);
+                *level = level_to_celsius(*level, unit);
             }
             if !levels.is_sorted_by_key(|l| l.temp) {
                 warnings.push(format!("\"{name}\": levels were not in ascending order"));
@@ -290,8 +292,32 @@ impl Config {
     }
 }
 
+/// Existing files are often in a legacy code page. Only labels can contain non-ASCII characters
+/// that matter, and Latin-1 covers most of those.
+pub fn decode(bytes: &[u8]) -> String {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => text.into(),
+        Err(_) => bytes.iter().copied().map(char::from).collect(),
+    }
+}
+
+/// The key in lower case. `None` for comments and other lines without a value.
+pub(crate) fn key_and_value(line: &str) -> Option<(String, &str)> {
+    let line = line.trim_start_matches('\u{feff}').trim();
+    if line.starts_with(['/', '#', ';']) {
+        return None;
+    }
+    let (key, value) = line.split_once('=')?;
+    Some((key.trim().to_ascii_lowercase(), value))
+}
+
 /// Reads whitespace-separated integers up to the first thing that is not one, like `sscanf`.
 fn leading_ints(value: &str) -> Vec<i32> {
+    leading_int_spans(value).into_iter().map(|i| i.1).collect()
+}
+
+/// As [`leading_ints`], with the position of each.
+pub(crate) fn leading_int_spans(value: &str) -> Vec<(Range<usize>, i32)> {
     let mut ints = vec![];
     let mut rest = value.trim_start();
     loop {
@@ -300,12 +326,14 @@ fn leading_ints(value: &str) -> Vec<i32> {
         if digits == 0 {
             return ints;
         }
+        let start = value.len() - rest.len();
         let (number, tail) = rest.split_at(sign + digits);
         let Ok(number) = number.parse::<i64>() else {
             return ints;
         };
         // Nothing sensible is larger, and calculations with these cannot overflow.
-        ints.push(number.clamp(-1_000_000, 1_000_000) as i32);
+        let number = number.clamp(-1_000_000, 1_000_000) as i32;
+        ints.push((start..start + sign + digits, number));
         rest = tail.trim_start();
     }
 }
@@ -318,7 +346,7 @@ fn parse_fan(fan: i32) -> Result<u8, String> {
     }
 }
 
-fn parse_level(value: &str) -> Result<Level, String> {
+pub(crate) fn parse_level(value: &str) -> Result<Level, String> {
     let ints = leading_ints(value);
     let [temp, fan, ref rest @ ..] = ints[..] else {
         return Err("a level needs a temperature and a fan level".into());
@@ -331,6 +359,15 @@ fn parse_level(value: &str) -> Result<Level, String> {
         hyst_up: hyst(0),
         hyst_down: hyst(1),
     })
+}
+
+pub(crate) fn level_to_celsius(level: Level, unit: Unit) -> Level {
+    Level {
+        temp: unit.to_celsius(level.temp),
+        fan: level.fan,
+        hyst_up: unit.delta_to_celsius(level.hyst_up),
+        hyst_down: unit.delta_to_celsius(level.hyst_down),
+    }
 }
 
 /// Labels end at the first `/`.
@@ -470,6 +507,28 @@ mod tests {
         assert_eq!(config.unit, Unit::Celsius);
         assert_eq!(config.profiles[0].levels[0].temp, 85);
         assert_eq!(warnings.len(), 1);
+    }
+
+    #[test]
+    fn knows_whether_the_curve_sets_the_unit() {
+        for (text, expected) in [
+            ("", true),
+            ("Level=50 0\nLevel=60 9", true),
+            ("Level=\nLevel=50 0", true),
+            ("Level=x\nLevel2=50 0", false),
+            ("Level2=50 0", false),
+            ("Level=45 9\nLevel=85 7", false),
+            ("Level=85 9", false),
+            ("Level=50 0\nLevel2=50 0", true),
+        ] {
+            assert_eq!(Config::parse(text).0.curve_sets_unit, expected, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn decodes_legacy_files() {
+        assert_eq!(decode(b"K\xFChl"), "Kühl");
+        assert_eq!(decode("Kühl".as_bytes()), "Kühl");
     }
 
     #[test]

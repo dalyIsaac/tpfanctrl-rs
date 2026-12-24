@@ -17,6 +17,11 @@ use super::theme::Theme;
 pub const HISTORY: usize = 120;
 
 pub type Fraction = (f32, f32);
+/// Lowest and highest temperature of an axis.
+pub type Range = (i32, i32);
+
+/// Of the vertical axis of the curve: 0-7, full speed, BIOS.
+pub const TOP_STEP: u8 = 9;
 
 #[derive(Default)]
 pub struct History {
@@ -67,30 +72,62 @@ impl History {
     }
 }
 
-/// Height of a fan level in the curve, where BIOS mode and full speed are on top.
-fn level_height(fan: u8) -> f32 {
-    let step = match fan {
-        f if f & BIOS != 0 => 9,
+/// Position of a fan level in the curve, where BIOS mode and full speed are on top.
+pub fn fan_step(fan: u8) -> u8 {
+    match fan {
+        f if f & BIOS != 0 => TOP_STEP,
         FULL_SPEED => 8,
         f => f.min(7),
-    };
-    1.0 - f32::from(step) / 9.0
+    }
+}
+
+/// The reverse of [`fan_step`].
+pub fn step_fan(step: u8) -> u8 {
+    match step {
+        0..=7 => step,
+        8 => FULL_SPEED,
+        _ => BIOS,
+    }
+}
+
+pub fn level_height(fan: u8) -> f32 {
+    1.0 - f32::from(fan_step(fan)) / f32::from(TOP_STEP)
+}
+
+/// The fan level nearest to a vertical position.
+pub fn fan_at(y: f32) -> u8 {
+    step_fan(((1.0 - y.clamp(0.0, 1.0)) * f32::from(TOP_STEP)).round() as u8)
 }
 
 /// Temperature range of the curve chart.
-pub fn curve_range(levels: &[Level]) -> (i32, i32) {
+pub fn curve_range(levels: &[Level]) -> Range {
     let low = levels.first().map_or(40, |l| l.temp) - 10;
     let high = levels.last().map_or(90, |l| l.temp) + 10;
     (low, high.max(low + 20))
 }
 
-pub fn curve_x(levels: &[Level], temp: i32) -> f32 {
-    let (low, high) = curve_range(levels);
+/// The same for editing: `range`, widened if there would be no space around the steps.
+pub fn edit_range(levels: &[Level], (low, high): Range) -> Range {
+    let (Some(first), Some(last)) = (levels.first(), levels.last()) else {
+        return (low, high);
+    };
+    (
+        low.min((first.temp - 5).div_euclid(10) * 10),
+        high.max((last.temp + 14).div_euclid(10) * 10),
+    )
+}
+
+pub fn curve_x((low, high): Range, temp: i32) -> f32 {
     ((temp - low) as f32 / (high - low) as f32).clamp(0.0, 1.0)
 }
 
+/// The temperature nearest to a horizontal position.
+pub fn temp_at((low, high): Range, x: f32) -> i32 {
+    low + (x.clamp(0.0, 1.0) * (high - low) as f32).round() as i32
+}
+
 /// Steps, as the fan keeps its level until the next threshold.
-pub fn curve_points(levels: &[Level]) -> Vec<Fraction> {
+pub fn curve_points(levels: &[Level], range: Range) -> Vec<Fraction> {
     let mut points = vec![];
     let Some(first) = levels.first() else {
         return points;
@@ -98,7 +135,7 @@ pub fn curve_points(levels: &[Level]) -> Vec<Fraction> {
     let mut height = level_height(first.fan);
     points.push((0.0, height));
     for level in levels {
-        let x = curve_x(levels, level.temp);
+        let x = curve_x(range, level.temp);
         points.push((x, height));
         height = level_height(level.fan);
         points.push((x, height));
@@ -107,7 +144,7 @@ pub fn curve_points(levels: &[Level]) -> Vec<Fraction> {
     points
 }
 
-fn place(bounds: Bounds<Pixels>, (x, y): Fraction) -> Point<Pixels> {
+pub fn place(bounds: Bounds<Pixels>, (x, y): Fraction) -> Point<Pixels> {
     point(
         bounds.left() + bounds.size.width * x,
         bounds.top() + bounds.size.height * y,
@@ -202,17 +239,26 @@ pub fn history_chart(
     .size_full()
 }
 
-pub fn curve_chart(levels: &[Level], temp: Option<i32>, theme: Theme) -> impl IntoElement {
-    let points = curve_points(levels);
-    let marker = temp.map(|temp| curve_x(levels, temp));
+/// `rows` is the number of spaces between grid lines, and `on_paint` can listen to events.
+pub fn curve_chart(
+    levels: &[Level],
+    range: Range,
+    temp: Option<i32>,
+    rows: usize,
+    theme: Theme,
+    on_paint: impl FnOnce(Bounds<Pixels>, &mut Window) + 'static,
+) -> impl IntoElement {
+    let points = curve_points(levels, range);
+    let marker = temp.map(|temp| curve_x(range, temp));
     canvas(
         |_, _, _| {},
         move |bounds, _, window, _| {
-            paint_grid(bounds, 3, theme.border, window);
+            paint_grid(bounds, rows, theme.border, window);
             if let Some(x) = marker {
                 paint_vertical(bounds, x, true, theme.muted, window);
             }
             paint_line(bounds, &points, theme.accent, window);
+            on_paint(bounds, window);
         },
     )
     .size_full()
@@ -221,6 +267,7 @@ pub fn curve_chart(levels: &[Level], temp: Option<i32>, theme: Theme) -> impl In
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
 
     fn history(temps: impl IntoIterator<Item = i32>) -> History {
         let mut history = History::default();
@@ -277,14 +324,72 @@ mod tests {
             Level::new(80, 7),
             Level::new(90, BIOS),
         ];
-        let points = curve_points(&levels);
+        let range = curve_range(&levels);
+        let points = curve_points(&levels, range);
         assert_eq!(points.first(), Some(&(0.0, 1.0)));
         assert_eq!(points.last(), Some(&(1.0, 0.0)));
         for pair in points.windows(2) {
             assert!(pair[0].0 <= pair[1].0 && pair[0].1 >= pair[1].1);
         }
-        assert_eq!(curve_x(&levels, 0), 0.0);
-        assert_eq!(curve_x(&levels, 70), 0.5);
-        assert_eq!(curve_points(&[]), []);
+        assert_eq!(curve_x(range, 0), 0.0);
+        assert_eq!(curve_x(range, 70), 0.5);
+        assert_eq!(curve_points(&[], (30, 60)), []);
+    }
+
+    fn any_range() -> impl Strategy<Value = Range> {
+        (-50..100, 20..300).prop_map(|(low, width)| (low, low + width))
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            cases: 2000,
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        })]
+
+        /// Clicking a step without moving the mouse must not change it.
+        #[test]
+        fn temperatures_survive_the_way_through_the_chart(
+            range in any_range(),
+            at in 0.0..=1.0,
+            left in 0.0f32..2000.0,
+            width in 100.0f32..3000.0,
+        ) {
+            let temp = range.0 + (f64::from(range.1 - range.0) * at) as i32;
+            // As pixels in a window, which is how the mouse reports it.
+            let pixel = left + curve_x(range, temp) * width;
+            prop_assert_eq!(temp_at(range, (pixel - left) / width), temp);
+        }
+
+        #[test]
+        fn positions_outside_give_the_nearest_value(range in any_range(), x in -5.0f32..5.0) {
+            let temp = temp_at(range, x);
+            prop_assert!((range.0..=range.1).contains(&temp));
+            prop_assert!(x > 0.0 || temp == range.0);
+            prop_assert!(x < 1.0 || temp == range.1);
+        }
+
+        #[test]
+        fn there_is_space_around_the_steps(temp in -20..150, width in 0..100) {
+            let levels = [Level::new(temp, 0), Level::new(temp + width, 7)];
+            let range = edit_range(&levels, (30, 100));
+            prop_assert!(range.0 <= 30 && range.1 >= 100);
+            prop_assert!(range.0 + 5 <= temp && temp + width + 5 <= range.1);
+            prop_assert_eq!(edit_range(&levels, range), range, "it does not keep growing");
+        }
+    }
+
+    #[test]
+    fn fan_levels_survive_the_way_through_the_chart() {
+        let mut last = 2.0;
+        for fan in (0..=7).chain([FULL_SPEED, BIOS]) {
+            assert_eq!(step_fan(fan_step(fan)), fan);
+            assert_eq!(fan_at(level_height(fan)), fan);
+            assert!(level_height(fan) < last, "each has a position of its own");
+            last = level_height(fan);
+        }
+        assert_eq!(fan_at(-3.0), BIOS);
+        assert_eq!(fan_at(3.0), 0);
+        assert_eq!(fan_step(0x84), TOP_STEP);
     }
 }
