@@ -121,8 +121,7 @@ fn run(args: Args) {
         }
         .run(messages);
         let _ = to_ui.unbounded_send(UiEvent::Exited);
-        // The UI cannot react if another program has closed gpui's hidden window, as `taskkill`
-        // does. The fan is back with the firmware, so nothing is lost by just ending.
+        // The UI cannot react if another program has closed gpui's hidden window. The fan is back with the firmware, so nothing is lost by just ending.
         thread::spawn(|| {
             thread::sleep(Duration::from_secs(3));
             std::process::exit(0);

@@ -263,7 +263,7 @@ impl State {
                 let _ = self.to_controller.send(Msg::Shutdown(Some(ack)));
                 let _ = done.recv_timeout(SHUTDOWN_TIMEOUT);
             }
-            // From `taskkill`, for example. The window is needed until the program ends.
+            // From another program. The window is needed until the program ends.
             WM_CLOSE => {
                 let _ = self.to_controller.send(Msg::Shutdown(None));
             }

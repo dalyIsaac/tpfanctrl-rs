@@ -57,7 +57,10 @@ function Start-Demo {
 }
 
 function Assert-CleanExit($How) {
-    if (-not $process.WaitForExit(15000)) { throw "${How}: program did not end" }
+    if (-not $process.WaitForExit(15000)) {
+        Get-Content $log
+        throw "${How}: program did not end"
+    }
     if ($process.ExitCode -ne 0) { throw "${How}: exit code $($process.ExitCode)" }
     if (-not (Select-String -Path $log -Pattern 'Exit: fan set to' -Quiet)) {
         Get-Content $log
@@ -103,23 +106,29 @@ try {
     [void][Native]::PostMessage($window, 0x10, [IntPtr]::Zero, [IntPtr]::Zero)   # WM_CLOSE
     Wait-Until 'closing the window only hides it' { -not [Native]::IsWindowVisible($window) }
 
+    [void][Native]::PostMessage($tray, $message, [IntPtr]::Zero, $toggle)
+    Wait-Until 'window is back' { [Native]::IsWindowVisible($window) }
+    taskkill /PID $process.Id
+    Wait-Until 'taskkill without /F does the same' { -not [Native]::IsWindowVisible($window) }
+
     [void][Native]::SendMessage($tray, 0x16, [IntPtr]1, [IntPtr]::Zero)          # WM_ENDSESSION
     Assert-CleanExit 'logoff'
 
     # gpui has a window of its own that ends the process at logoff. Ours may be told later.
+    # Without that window, gpui cannot end the program any more.
     foreach ($case in @(
-            @{ How = 'logoff, gpui first'; Class = 'Zed::PlatformWindow' },
-            @{ How = 'taskkill' })) {
+            @{ How = 'logoff, gpui first'; Message = 0x16; Classes = @('Zed::PlatformWindow') },
+            @{ How = 'closing all windows'; Message = 0x10
+                Classes = @('Zed::PlatformWindow', 'tpfanctrl-tray') })) {
         Start-Demo
         Wait-Until 'fan is controlled' {
             (Test-Path $log) -and (Select-String -Path $log -Pattern 'Smart: fan set' -Quiet)
         }
-        if ($case.Class) {
-            $target = [Native]::FindWindow($case.Class, [NullString]::Value)
-            if ($target -eq 0) { throw "No window of class $($case.Class)" }
-            [void][Native]::SendMessage($target, 0x16, [IntPtr]1, [IntPtr]::Zero)
+        foreach ($class in $case.Classes) {
+            $target = [Native]::FindWindow($class, [NullString]::Value)
+            if ($target -eq 0) { throw "No window of class $class" }
+            [void][Native]::SendMessage($target, $case.Message, [IntPtr]1, [IntPtr]::Zero)
         }
-        else { taskkill /PID $process.Id }
         Assert-CleanExit $case.How
     }
 }
