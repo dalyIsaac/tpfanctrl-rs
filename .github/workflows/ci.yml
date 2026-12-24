@@ -37,6 +37,28 @@ jobs:
       - name: Test
         run: cargo test --workspace --locked
 
+  driver-abi:
+    name: Driver structures match the WDK
+    runs-on: windows-latest
+    env:
+      WDK_VERSION: 10.0.26100.6584
+      WDK_SHA256: c393d03dfb640b5c92f546b32f6770ef68cd3aaf691956e7d66d8e2c28a1b55e
+    steps:
+      - uses: actions/checkout@v7
+      # Only for its headers, and only for this check: nothing we ship is built with it.
+      - name: Download the WDK headers
+        shell: pwsh
+        run: |
+          $id = 'microsoft.windows.wdk.x64'
+          $url = "https://api.nuget.org/v3-flatcontainer/$id/$env:WDK_VERSION/$id.$env:WDK_VERSION.nupkg"
+          Invoke-WebRequest $url -OutFile "$env:RUNNER_TEMP/wdk.zip"
+          $hash = (Get-FileHash "$env:RUNNER_TEMP/wdk.zip").Hash
+          if ($hash -ne $env:WDK_SHA256) { throw "Unexpected hash $hash" }
+          Expand-Archive "$env:RUNNER_TEMP/wdk.zip" "$env:RUNNER_TEMP/wdk"
+      - name: Check
+        shell: cmd
+        run: scripts\check-layout.cmd "%RUNNER_TEMP%\wdk\c\Include\10.0.26100.0"
+
   package:
     name: Windows package
     runs-on: windows-latest
@@ -53,10 +75,6 @@ jobs:
         run: |
           cargo clippy --release --locked
           cargo build --release --locked
-      - name: Check driver structures against the WDK
-        shell: cmd
-        run: scripts\check-layout.cmd
-
       - name: Build app
         run: cargo build --release --locked
 
@@ -98,7 +116,7 @@ jobs:
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [core, test, package]
+    needs: [core, test, driver-abi, package]
     runs-on: ubuntu-latest
     permissions:
       contents: write

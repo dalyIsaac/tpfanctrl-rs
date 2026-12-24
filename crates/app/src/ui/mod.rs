@@ -392,7 +392,7 @@ impl MainView {
         let hint = match mode {
             Some(Mode::Bios) => "The firmware controls the fan.",
             Some(Mode::Smart) => "The fan follows the curve below.",
-            Some(Mode::Manual) => "The fan stays at this level until it gets too hot.",
+            Some(Mode::Manual) => "Until it gets too hot.",
             None => "",
         };
 
