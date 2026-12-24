@@ -147,21 +147,31 @@ jobs:
           name: tpfanctrl
           path: dist
 
+  # Every push to main becomes a release, once everything else has passed.
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
     needs: [core, proofs, test, package]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with:
           name: tpfanctrl
-          path: tpfanctrl
-      - run: |
+          path: dist
+      - name: Release
+        run: |
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            tag=$GITHUB_REF_NAME
+          else
+            # Major and minor version from Cargo.toml; the run number makes each release unique.
+            version=$(sed -n 's/^version = "\([0-9]*\.[0-9]*\)\..*/\1/p' Cargo.toml)
+            test -n "$version"
+            tag=v$version.$GITHUB_RUN_NUMBER
+          fi
           # Without a top folder, as the README says to extract it to a folder for the program.
-          (cd tpfanctrl && zip -r "../tpfanctrl-$GITHUB_REF_NAME.zip" .)
-          gh release create "$GITHUB_REF_NAME" "tpfanctrl-$GITHUB_REF_NAME.zip" \
-            --repo "$GITHUB_REPOSITORY" --generate-notes
+          (cd dist && zip -r "../tpfanctrl-$tag.zip" .)
+          gh release create "$tag" "tpfanctrl-$tag.zip" --target "$GITHUB_SHA" --generate-notes
         env:
           GH_TOKEN: ${{ github.token }}

@@ -130,7 +130,9 @@ app builds on Windows with the Visual Studio C++ tools. It also runs on Linux, i
 for work on the UI.
 
 CI builds and tests everything on Windows, tries the PawnIO client with the real driver, and
-operates the real window and tray icon in demo mode. Pushing a tag like `v0.1.0` creates a release.
+operates the real window and tray icon in demo mode. Each push to `main` that passes
+creates a release, such as `v0.1.57`: the version in `Cargo.toml` and the number of the CI run. A
+pushed tag like `v1.0.0` does, too.
 
 Beyond ordinary tests, there are two kinds of checks for the parts that matter for safety:
 
