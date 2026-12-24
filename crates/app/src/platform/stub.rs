@@ -32,7 +32,11 @@ pub fn run_watchdog() -> bool {
     false
 }
 
-pub fn set_startup(_: bool) -> Result<(), String> {
+pub fn install_startup(_: &[String]) -> Result<String, String> {
+    Err(UNSUPPORTED.into())
+}
+
+pub fn uninstall_startup() -> Result<String, String> {
     Err(UNSUPPORTED.into())
 }
 
@@ -40,7 +44,7 @@ pub fn message(text: &str) {
     println!("{text}");
 }
 
-pub fn relaunch_elevated() -> bool {
+pub fn relaunch_elevated(_: &[String]) -> bool {
     false
 }
 

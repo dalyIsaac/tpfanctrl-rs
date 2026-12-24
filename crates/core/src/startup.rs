@@ -6,9 +6,10 @@
 
 pub const TASK_NAME: &str = "tpfanctrl";
 
-pub fn task_xml(exe: &str, user: &str) -> String {
+/// `arguments` must already be quoted as a command line.
+pub fn task_xml(exe: &str, arguments: &str, user: &str) -> String {
     let dir = exe.rsplit_once('\\').map_or("", |(dir, _)| dir);
-    let [exe, dir, user] = [exe, dir, user].map(escape);
+    let [exe, arguments, dir, user] = [exe, arguments, dir, user].map(escape);
     format!(
         r#"<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
@@ -33,6 +34,7 @@ pub fn task_xml(exe: &str, user: &str) -> String {
   <Actions Context="Author">
     <Exec>
       <Command>{exe}</Command>
+      <Arguments>{arguments}</Arguments>
       <WorkingDirectory>{dir}</WorkingDirectory>
     </Exec>
   </Actions>
@@ -53,7 +55,8 @@ mod tests {
 
     #[test]
     fn describes_the_task() {
-        let xml = task_xml(r"C:\Tools & Co\tpfanctrl.exe", r"PC\me");
+        let xml = task_xml(r"C:\Tools & Co\tpfanctrl.exe", r#""--minimized""#, r"PC\me");
+        assert!(xml.contains(r#"<Arguments>"--minimized"</Arguments>"#));
         assert!(xml.contains(r"<Command>C:\Tools &amp; Co\tpfanctrl.exe</Command>"));
         assert!(xml.contains(r"<WorkingDirectory>C:\Tools &amp; Co</WorkingDirectory>"));
         assert_eq!(xml.matches(r"<UserId>PC\me</UserId>").count(), 2);

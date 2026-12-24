@@ -11,7 +11,9 @@ Usage: tpfanctrl [options]
   --uninstall-startup  Undo --install-startup
   --help               Show this text";
 
-/// Internal: run as the second process described in `watchdog.rs`.
+pub const INSTALL_STARTUP: &str = "--install-startup";
+pub const UNINSTALL_STARTUP: &str = "--uninstall-startup";
+/// Internal: run as the second process described in `tpfan_core::watchdog`.
 pub const WATCHDOG: &str = "--watchdog";
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -46,14 +48,33 @@ impl Args {
                     let path = args.next().ok_or("--config needs a file name")?;
                     parsed.config = Some(path.into());
                 }
-                "--install-startup" => parsed.action = Action::InstallStartup,
-                "--uninstall-startup" => parsed.action = Action::UninstallStartup,
+                INSTALL_STARTUP => parsed.action = Action::InstallStartup,
+                UNINSTALL_STARTUP => parsed.action = Action::UninstallStartup,
                 WATCHDOG => parsed.action = Action::Watchdog,
                 "--help" | "-h" | "/?" => parsed.action = Action::Help,
                 other => return Err(format!("Unknown option {other}")),
             }
         }
         Ok(parsed)
+    }
+
+    /// The options for starting the program again, from any directory.
+    pub fn to_options(&self) -> Vec<String> {
+        let mut options = vec![];
+        for (set, option) in [
+            (self.demo, "--demo"),
+            (self.minimized, "--minimized"),
+            (self.force, "--force"),
+        ] {
+            if set {
+                options.push(option.to_string());
+            }
+        }
+        if let Some(path) = &self.config {
+            let path = std::path::absolute(path).unwrap_or_else(|_| path.clone());
+            options.extend(["--config".into(), path.to_string_lossy().into_owned()]);
+        }
+        options
     }
 }
 
@@ -75,6 +96,16 @@ mod tests {
             parse("--install-startup").unwrap().action,
             Action::InstallStartup
         );
+    }
+
+    #[test]
+    fn options_do_not_depend_on_the_directory() {
+        let options = parse("--config a.ini --force").unwrap().to_options();
+        assert_eq!(options[..2], ["--force", "--config"]);
+        let path = std::path::Path::new(&options[2]);
+        assert!(path.is_absolute() && path.ends_with("a.ini"));
+        let again = Args::parse(options.clone()).unwrap();
+        assert_eq!(again.to_options(), options);
     }
 
     #[test]

@@ -8,7 +8,9 @@ use tpfan_core::{Config, startup};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::System::Diagnostics::Debug::Beep;
 use windows_sys::Win32::System::Registry::*;
-use windows_sys::Win32::System::SystemInformation::{GetLocalTime, GetTickCount64};
+use windows_sys::Win32::System::SystemInformation::{
+    GetLocalTime, GetSystemDirectoryW, GetTickCount64,
+};
 use windows_sys::Win32::System::Threading::*;
 use windows_sys::Win32::UI::Shell::{IsUserAnAdmin, ShellExecuteW};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -29,7 +31,7 @@ pub fn message(text: &str) {
 }
 
 /// Starts an elevated copy if necessary. Returns whether this process should end.
-pub fn relaunch_elevated() -> bool {
+pub fn relaunch_elevated(options: &[String]) -> bool {
     // SAFETY: no preconditions.
     if unsafe { IsUserAnAdmin() } != 0 {
         return false;
@@ -37,10 +39,13 @@ pub fn relaunch_elevated() -> bool {
     let Ok(exe) = std::env::current_exe() else {
         return false;
     };
-    let arguments: Vec<_> = std::env::args().skip(1).map(|a| quote(&a)).collect();
-    let started = shell_execute("runas", &exe.to_string_lossy(), &arguments.join(" "));
-    // If the user declined, go on; the window will explain what is missing.
-    started
+    // If the user declines, go on; the window will explain what is missing.
+    shell_execute("runas", &exe.to_string_lossy(), &command_line(options))
+}
+
+fn command_line(options: &[String]) -> String {
+    let quoted: Vec<_> = options.iter().map(|option| quote(option)).collect();
+    quoted.join(" ")
 }
 
 /// Quotes an argument the way `CommandLineToArgvW` undoes it.
@@ -89,8 +94,11 @@ pub fn open_file(path: &Path) {
 }
 
 fn system_directory() -> String {
-    let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
-    format!(r"{root}\System32")
+    // Not from an environment variable: we are elevated, but those belong to the user.
+    let mut buffer = [0; 260];
+    // SAFETY: a buffer of the size given.
+    let length = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) };
+    String::from_utf16_lossy(&buffer[..(length as usize).min(buffer.len())])
 }
 
 /// Returns false if another instance, or the original TPFanControl, is running.
@@ -175,15 +183,18 @@ pub fn registry_string(key: &str, value: &str) -> Option<String> {
     Some(text.trim_end_matches('\0').trim().to_string())
 }
 
-/// Adds or removes the scheduled task that starts the program at logon.
-pub fn set_startup(enabled: bool) -> Result<(), String> {
-    if !enabled {
-        return schtasks(&["/Delete", "/F", "/TN", startup::TASK_NAME]);
-    }
+/// Removes the scheduled task.
+pub fn uninstall_startup() -> Result<String, String> {
+    schtasks(&["/Delete", "/F", "/TN", startup::TASK_NAME])?;
+    Ok("tpfanctrl no longer starts automatically.".into())
+}
+
+/// Adds the scheduled task that starts the program with `options` at logon.
+pub fn install_startup(options: &[String]) -> Result<String, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let variable = |name| std::env::var(name).map_err(|_| format!("{name} is not set"));
     let user = format!(r"{}\{}", variable("USERDOMAIN")?, variable("USERNAME")?);
-    let xml = startup::task_xml(&exe.to_string_lossy(), &user);
+    let xml = startup::task_xml(&exe.to_string_lossy(), &command_line(options), &user);
     let bytes: Vec<u8> = format!("\u{feff}{xml}")
         .encode_utf16()
         .flat_map(u16::to_le_bytes)
@@ -194,7 +205,18 @@ pub fn set_startup(enabled: bool) -> Result<(), String> {
     let path = file.to_string_lossy();
     let result = schtasks(&["/Create", "/F", "/TN", startup::TASK_NAME, "/XML", &path]);
     let _ = std::fs::remove_file(&file);
-    result
+    result?;
+
+    let mut text = String::from("tpfanctrl will start when you log on.");
+    let protected = variable("ProgramFiles").is_ok_and(|dir| exe.starts_with(dir));
+    if !protected {
+        text += &format!(
+            "\n\nIt will run as administrator without asking. Any program that can change files in \
+             {} could use that, so a folder in \"Program Files\" is safer.",
+            exe.parent().unwrap_or(&exe).display()
+        );
+    }
+    Ok(text)
 }
 
 fn schtasks(arguments: &[&str]) -> Result<(), String> {

@@ -27,7 +27,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use super::wide;
 use crate::controller::{Msg, Update};
-use crate::ui::UiEvent;
+use crate::ui::{SHUTDOWN_TIMEOUT, UiEvent};
 
 const CLASS_NAME: &str = "tpfanctrl-tray";
 const ICON_ID: u32 = 1;
@@ -35,10 +35,10 @@ const ICON_ID: u32 = 1;
 const WM_ICON: u32 = WM_APP;
 const WM_UPDATE: u32 = WM_APP + 1;
 const WM_SHOW_INSTANCE: u32 = WM_APP + 2;
+const WM_REMOVE_ICON: u32 = WM_APP + 3;
 
-/// Windows allows about this long before it suspends or ends the session regardless.
+/// Windows allows about this long before it suspends regardless.
 const POWER_TIMEOUT: Duration = Duration::from_millis(1800);
-const SESSION_END_TIMEOUT: Duration = Duration::from_millis(4000);
 
 static MAIN_WINDOW: AtomicIsize = AtomicIsize::new(0);
 
@@ -83,6 +83,7 @@ impl Tray {
             to_ui,
             config_path,
             icon: Cell::new(null_mut()),
+            removed: Cell::new(false),
             drawn: RefCell::default(),
             current: RefCell::default(),
             // SAFETY: null-terminated string.
@@ -106,12 +107,32 @@ impl Tray {
     }
 }
 
+impl Drop for Tray {
+    fn drop(&mut self) {
+        // Otherwise the icon would stay until the mouse moves over it.
+        // SAFETY: a stale window makes this fail harmlessly.
+        unsafe {
+            SendMessageTimeoutW(
+                self.hwnd as HWND,
+                WM_REMOVE_ICON,
+                0,
+                0,
+                SMTO_ABORTIFHUNG,
+                1000,
+                null_mut(),
+            )
+        };
+    }
+}
+
 struct State {
     shared: Shared,
     to_controller: Sender<Msg>,
     to_ui: UnboundedSender<UiEvent>,
     config_path: PathBuf,
     icon: Cell<HICON>,
+    /// The program is about to end.
+    removed: Cell<bool>,
     /// What the icon currently shows, to avoid redrawing it every cycle.
     drawn: RefCell<Option<(String, Rgb, Rgb)>>,
     current: RefCell<Option<(Snapshot, Arc<Config>)>>,
@@ -161,7 +182,6 @@ fn run(state: State, ready: impl FnOnce(HWND)) {
             DEVICE_NOTIFY_WINDOW_HANDLE,
         );
         state.refresh(hwnd);
-        state.add_icon(hwnd);
         ready(hwnd);
 
         let mut message = MSG::default();
@@ -237,9 +257,14 @@ impl State {
                 // The process may be killed as soon as this returns.
                 let (ack, done) = sync_channel(1);
                 let _ = self.to_controller.send(Msg::Shutdown(Some(ack)));
-                let _ = done.recv_timeout(SESSION_END_TIMEOUT);
+                let _ = done.recv_timeout(SHUTDOWN_TIMEOUT);
             }
-            WM_DESTROY => {
+            // From `taskkill`, for example. The window is needed until the program ends.
+            WM_CLOSE => {
+                let _ = self.to_controller.send(Msg::Shutdown(None));
+            }
+            WM_REMOVE_ICON => {
+                self.removed.set(true);
                 let data = self.icon_data(hwnd);
                 // SAFETY: valid structure.
                 unsafe { Shell_NotifyIconW(NIM_DELETE, &data) };
@@ -267,6 +292,9 @@ impl State {
 
     /// Shows the latest snapshot.
     fn refresh(&self, hwnd: HWND) {
+        if self.removed.get() {
+            return;
+        }
         let latest = self.shared.lock().unwrap().clone();
         let previous = self.current.replace(latest.clone());
         let config = latest.as_ref().map(|(_, config)| config.clone());
@@ -287,11 +315,11 @@ impl State {
             let new = draw_icon(&look.0, background, foreground);
             self.drawn.replace(Some(look));
             let old = self.icon.replace(new);
-            self.notify(NIM_MODIFY, hwnd, None);
+            self.show_icon(hwnd);
             // SAFETY: the shell has its own copy of the previous icon, and now the new one.
             unsafe { DestroyIcon(old) };
         } else {
-            self.notify(NIM_MODIFY, hwnd, None);
+            self.show_icon(hwnd);
         }
 
         let old_fault = previous.and_then(|(snapshot, _)| snapshot.fault);
@@ -329,6 +357,13 @@ impl State {
         }
     }
 
+    fn show_icon(&self, hwnd: HWND) {
+        // Adding it can fail while Explorer is busy, as at logon.
+        if !self.notify(NIM_MODIFY, hwnd, None) {
+            self.add_icon(hwnd);
+        }
+    }
+
     fn add_icon(&self, hwnd: HWND) {
         self.notify(NIM_ADD, hwnd, None);
         let mut data = self.icon_data(hwnd);
@@ -337,7 +372,7 @@ impl State {
         unsafe { Shell_NotifyIconW(NIM_SETVERSION, &data) };
     }
 
-    fn notify(&self, action: NOTIFY_ICON_MESSAGE, hwnd: HWND, balloon: Option<&str>) {
+    fn notify(&self, action: NOTIFY_ICON_MESSAGE, hwnd: HWND, balloon: Option<&str>) -> bool {
         let tooltip = match &*self.current.borrow() {
             Some((snapshot, config)) => tray::tooltip(snapshot, config),
             None => "tpfanctrl".into(),
@@ -354,7 +389,7 @@ impl State {
             copy_wide(&mut data.szInfo, text);
         }
         // SAFETY: valid structure.
-        unsafe { Shell_NotifyIconW(action, &data) };
+        unsafe { Shell_NotifyIconW(action, &data) != 0 }
     }
 
     fn show_menu(&self, hwnd: HWND, x: i32, y: i32) {

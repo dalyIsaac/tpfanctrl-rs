@@ -41,7 +41,12 @@ pub struct Update {
     pub disconnected: bool,
 }
 
-pub fn load_config(path: &Path) -> (Config, Vec<String>) {
+pub fn default_config() -> Config {
+    Config::parse(DEFAULT_CONFIG).0
+}
+
+/// Returns the configuration and notes for the log.
+pub fn load_config(path: &Path) -> Result<(Config, Vec<String>), String> {
     let text = match fs::read(path) {
         Ok(bytes) => decode(bytes),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -50,14 +55,11 @@ pub fn load_config(path: &Path) -> (Config, Vec<String>) {
                 Ok(()) => format!("Created {}", path.display()),
                 Err(e) => format!("Using defaults; cannot create {}: {e}", path.display()),
             };
-            return (Config::parse(DEFAULT_CONFIG).0, vec![note]);
+            return Ok((default_config(), vec![note]));
         }
-        Err(e) => {
-            let note = format!("Using defaults; cannot read {}: {e}", path.display());
-            return (Config::parse(DEFAULT_CONFIG).0, vec![note]);
-        }
+        Err(e) => return Err(format!("Cannot read {}: {e}", path.display())),
     };
-    Config::parse(&text)
+    Ok(Config::parse(&text))
 }
 
 /// Existing files are often in a legacy code page. Only labels can contain non-ASCII characters
@@ -92,27 +94,30 @@ where
                 .push(format!("Waiting {} s", self.start_delay.as_secs()));
         }
         let start = Instant::now() + self.start_delay;
-        while let Some(left) = start.checked_duration_since(Instant::now()) {
-            match messages.recv_timeout(left) {
-                Ok(Msg::Shutdown(ack)) => {
-                    if let Some(ack) = ack {
-                        let _ = ack.try_send(());
-                    }
-                    return;
-                }
-                Err(RecvTimeoutError::Disconnected) => return,
-                _ => {}
-            }
-        }
-
-        self.start_csv();
+        let mut csv_started = false;
+        // Windows reports these only once, so remember them for engines created later.
+        let mut lid_closed = false;
+        let mut suspended = false;
         let mut engine: Option<Engine<BoxedEc>> = None;
         let mut acks: Vec<SyncSender<()>> = vec![];
 
         let shutdown_ack = 'main: loop {
-            if engine.is_none() {
+            let delay = start.saturating_duration_since(Instant::now());
+            if !delay.is_zero() {
+                let snapshot = Snapshot {
+                    read_only: true,
+                    unit: self.config.unit,
+                    ..Snapshot::default()
+                };
+                self.emit(snapshot, false);
+            } else if engine.is_none() {
                 match (self.open_ec)() {
-                    Ok(ec) => engine = Some(Engine::new(ec, self.config.clone())),
+                    Ok(ec) => {
+                        let mut new = Engine::new(ec, self.config.clone());
+                        new.handle(Command::Lid { closed: lid_closed });
+                        new.handle(Command::Suspend { suspended });
+                        engine = Some(new);
+                    }
                     Err(error) => {
                         let snapshot = Snapshot {
                             fault: Some(error.clone()),
@@ -125,7 +130,11 @@ where
                     }
                 }
             }
-            let mut wait = RETRY_INTERVAL;
+            let mut wait = if delay.is_zero() {
+                RETRY_INTERVAL
+            } else {
+                delay
+            };
             if let Some(engine) = &mut engine {
                 engine.tick();
                 self.log.extend(engine.take_log());
@@ -135,7 +144,13 @@ where
                     platform::beep(frequency, duration);
                 }
                 let snapshot = engine.snapshot().clone();
-                self.write_csv(&snapshot);
+                if self.config.log_to_csv && snapshot.ready {
+                    if !csv_started {
+                        self.start_csv();
+                        csv_started = true;
+                    }
+                    self.write_csv(&snapshot);
+                }
                 self.emit(snapshot, false);
                 wait = Duration::from_secs(self.config.cycle_secs);
             }
@@ -147,19 +162,28 @@ where
             let deadline = Instant::now() + wait;
             let mut received = messages.recv_timeout(deadline.duration_since(Instant::now()));
             loop {
+                if let Ok(Msg::Command(command) | Msg::Sync(command, _)) = &received {
+                    match *command {
+                        Command::Lid { closed } => lid_closed = closed,
+                        Command::Suspend { suspended: value } => suspended = value,
+                        _ => {}
+                    }
+                }
                 match received {
                     Ok(Msg::Shutdown(ack)) => break 'main ack,
                     Err(RecvTimeoutError::Disconnected) => break 'main None,
                     Err(RecvTimeoutError::Timeout) => break,
                     Ok(Msg::Retry) => {}
-                    Ok(Msg::ReloadConfig) => {
-                        let (config, warnings) = load_config(&self.config_path);
-                        self.log.extend(warnings);
-                        self.config = config.clone();
-                        if let Some(engine) = &mut engine {
-                            engine.handle(Command::Reload(Box::new(config)));
+                    Ok(Msg::ReloadConfig) => match load_config(&self.config_path) {
+                        Ok((config, warnings)) => {
+                            self.log.extend(warnings);
+                            self.config = config.clone();
+                            if let Some(engine) = &mut engine {
+                                engine.handle(Command::Reload(Box::new(config)));
+                            }
                         }
-                    }
+                        Err(error) => self.log.push(format!("{error}; nothing changed")),
+                    },
                     Ok(Msg::Command(command)) => {
                         if let Some(engine) = &mut engine {
                             engine.handle(command);
@@ -206,23 +230,19 @@ where
         });
     }
 
-    fn start_csv(&mut self) {
-        if self.config.log_to_csv {
-            let path = self.log_dir.join(csv::FILE_NAME);
-            let _ = fs::rename(&path, self.log_dir.join(csv::LAST_FILE_NAME));
-            append(&path, &[csv::header(&self.config)]);
-        }
+    fn start_csv(&self) {
+        let path = self.log_dir.join(csv::FILE_NAME);
+        let _ = fs::rename(&path, self.log_dir.join(csv::LAST_FILE_NAME));
+        append(&path, &[csv::header(&self.config)]);
     }
 
     fn write_csv(&self, snapshot: &Snapshot) {
-        if self.config.log_to_csv && snapshot.ready {
-            let time = platform::local_time();
-            let time = time.split(' ').next_back().unwrap_or_default();
-            append(
-                &self.log_dir.join(csv::FILE_NAME),
-                &[csv::row(time, snapshot)],
-            );
-        }
+        let time = platform::local_time();
+        let time = time.split(' ').next_back().unwrap_or_default();
+        append(
+            &self.log_dir.join(csv::FILE_NAME),
+            &[csv::row(time, snapshot)],
+        );
     }
 }
 
@@ -288,7 +308,7 @@ mod tests {
         let (shared, log_dir) = (ec.clone(), dir.clone());
         let thread = thread::spawn(move || {
             Controller {
-                config: load_config(&config_path).0,
+                config: load_config(&config_path).unwrap().0,
                 config_path,
                 log_dir,
                 log: vec![],
@@ -400,6 +420,33 @@ mod tests {
     }
 
     #[test]
+    fn unreadable_file_changes_nothing() {
+        let f = start("Cycle=60\nLevel=30 6\n", 0);
+        f.next();
+        let path = f.dir.join("test.ini");
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        f.send.send(Msg::ReloadConfig).unwrap();
+        let update = f.next();
+        assert_eq!(update.config.cycle_secs, 60);
+        assert_eq!(update.snapshot.fan_ctrl, 6);
+        assert!(update.log[0].contains("nothing changed"), "{update:?}");
+        f.stop();
+    }
+
+    #[test]
+    fn remembers_the_lid_until_the_ec_is_open() {
+        let f = start("Cycle=60\nLevel=30 1\n", 1);
+        assert!(f.next().disconnected);
+        let lid = Command::Lid { closed: true };
+        f.send.send(Msg::Command(lid)).unwrap();
+        let update = f.next();
+        assert!(update.snapshot.held);
+        assert_eq!(f.fan(), 0x80);
+        f.stop();
+    }
+
+    #[test]
     fn can_exit_during_the_start_delay() {
         let (send, messages) = channel();
         send.send(Msg::Shutdown(None)).unwrap();
@@ -431,9 +478,9 @@ mod tests {
     fn creates_a_missing_config() {
         let dir = temp_dir();
         let path = dir.join("new.ini");
-        let (config, notes) = load_config(&path);
+        let (config, notes) = load_config(&path).unwrap();
         assert_eq!(notes.len(), 1);
-        assert_eq!(load_config(&path), (config, vec![]));
+        assert_eq!(load_config(&path), Ok((config, vec![])));
         fs::remove_dir_all(dir).unwrap();
     }
 

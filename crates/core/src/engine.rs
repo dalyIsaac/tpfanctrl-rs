@@ -124,7 +124,7 @@ impl Snapshot {
 
 /// One consistent set of EC readings.
 struct Sample {
-    fan_ctrl: u8,
+    fan_ctrl: [u8; 2],
     rpm: [u16; 2],
     temps: [u8; SENSOR_COUNT],
 }
@@ -140,6 +140,14 @@ pub struct Engine<E> {
     last_level: Option<usize>,
     lid_closed: bool,
     suspended: bool,
+    /// We may have taken a fan from the firmware and not handed it back yet.
+    ours: bool,
+    /// The last attempt to set the fans did not succeed for both, or nothing has been set yet since
+    /// the mode was entered.
+    unfinished: bool,
+    fan2_ctrl: u8,
+    /// A second fan has been seen turning. Models with one fan may report any level for the other.
+    second_fan: bool,
     /// Effective mode in the previous cycle.
     previous: Option<Mode>,
     log: Vec<String>,
@@ -148,15 +156,10 @@ pub struct Engine<E> {
 
 impl<E: Ec> Engine<E> {
     pub fn new(ec: E, config: Config) -> Self {
-        let mode = match config.active {
-            2 => Mode::Smart,
-            3 => Mode::Manual,
-            _ => Mode::Bios,
-        };
         let mut engine = Self {
             ec,
             snapshot: Snapshot {
-                mode,
+                mode: start_mode(&config),
                 manual_level: config.manual_level,
                 ..Snapshot::default()
             },
@@ -164,6 +167,10 @@ impl<E: Ec> Engine<E> {
             last_level: None,
             lid_closed: false,
             suspended: false,
+            ours: false,
+            unfinished: false,
+            fan2_ctrl: 0,
+            second_fan: false,
             previous: None,
             log: vec![],
             beep: false,
@@ -211,6 +218,9 @@ impl<E: Ec> Engine<E> {
             }
             Command::Reload(config) => {
                 self.config = *config;
+                if self.snapshot.read_only {
+                    self.snapshot.mode = start_mode(&self.config);
+                }
                 self.apply_config();
                 self.last_level = None;
                 self.log("Configuration reloaded");
@@ -281,6 +291,13 @@ impl<E: Ec> Engine<E> {
 
     /// One control cycle: read everything, then adjust the fan if necessary.
     pub fn tick(&mut self) {
+        self.snapshot.held = self.held();
+        // This must not depend on whether the sensors can be read.
+        if self.effective_mode() == Mode::Bios
+            && (self.ours || self.unfinished && !self.snapshot.read_only)
+        {
+            self.set_fan("BIOS", BIOS);
+        }
         let sample = match self.read_sample() {
             Ok(sample) => sample,
             Err(EcFailure(reason)) => return self.on_read_error(&reason),
@@ -298,7 +315,19 @@ impl<E: Ec> Engine<E> {
 
     /// Returns the fan to the firmware for good. Reports whether that worked.
     pub fn shut_down(&mut self) -> bool {
-        self.snapshot.read_only || self.set_fan("Exit", BIOS)
+        self.snapshot.read_only && !self.ours || self.set_fan("Exit", BIOS)
+    }
+
+    fn held(&self) -> bool {
+        self.lid_closed || self.suspended
+    }
+
+    fn effective_mode(&self) -> Mode {
+        if self.held() {
+            Mode::Bios
+        } else {
+            self.snapshot.mode
+        }
     }
 
     fn on_read_error(&mut self, reason: &str) {
@@ -315,7 +344,9 @@ impl<E: Ec> Engine<E> {
             } else if self.snapshot.fault.is_none() {
                 self.snapshot.fault = Some(format!("Cannot read the EC: {reason}"));
             }
-            if !self.snapshot.read_only {
+            let first = errors == self.config.max_read_errors + 1;
+            // From then on, `tick` keeps trying if necessary.
+            if !self.snapshot.read_only && first {
                 self.set_fan("Read errors", BIOS);
             }
         }
@@ -329,28 +360,21 @@ impl<E: Ec> Engine<E> {
             self.set_mode(Mode::Smart);
         }
 
-        self.snapshot.held = self.lid_closed || self.suspended;
-        let mode = if self.snapshot.held {
-            Mode::Bios
-        } else {
-            self.snapshot.mode
-        };
+        let mode = self.effective_mode();
         if self.previous != Some(mode) {
             self.last_level = None;
             self.previous = Some(mode);
+            // Write even if the fan already has the right level: only then it is ours to guard.
+            self.unfinished |= mode != Mode::Bios;
         }
         if self.snapshot.read_only {
             return;
         }
 
-        let current = self.snapshot.fan_ctrl;
         let ok = match mode {
-            Mode::Bios => matches(BIOS, current) || self.set_fan("BIOS", BIOS),
-            Mode::Manual => {
-                let level = self.snapshot.manual_level;
-                matches(level, current) || self.set_fan("Manual", level)
-            }
-            Mode::Smart => self.smart(current),
+            Mode::Bios => self.ensure_fan("BIOS", BIOS),
+            Mode::Manual => self.ensure_fan("Manual", self.snapshot.manual_level),
+            Mode::Smart => self.smart(),
         };
         if ok {
             self.snapshot.fault = None;
@@ -359,11 +383,16 @@ impl<E: Ec> Engine<E> {
         }
     }
 
-    fn smart(&mut self, current: u8) -> bool {
+    fn smart(&mut self) -> bool {
+        let current = self.snapshot.fan_ctrl;
         let Some(temp) = self.snapshot.max_temp else {
             return false;
         };
         let levels = &self.config.profiles[self.snapshot.profile].levels;
+        // If something else has changed the fan, our hysteresis must not keep it that way.
+        self.last_level = self
+            .last_level
+            .filter(|&i| levels.get(i).is_some_and(|l| matches(l.fan, current)));
         let decision = smart::decide(&smart::Input {
             levels,
             temp,
@@ -371,34 +400,67 @@ impl<E: Ec> Engine<E> {
             last: self.last_level,
             full_speed_is_normal: self.config.full_speed_is_normal,
         });
-        let Some(index) = decision else {
+        let Some(index) = decision.or(self.last_level) else {
             return true;
         };
         let fan = levels[index].fan;
-        let ok = self.set_fan("Smart", fan);
+        let ok = self.ensure_fan("Smart", fan);
         if ok {
             self.last_level = Some(index);
         }
         ok
     }
 
+    /// Sets the fans unless both are known to be at `level`.
+    fn ensure_fan(&mut self, reason: &str, level: u8) -> bool {
+        let done = !self.unfinished
+            && matches(level, self.snapshot.fan_ctrl)
+            && (!self.second_fan || matches(level, self.fan2_ctrl));
+        done || self.set_fan(reason, level)
+    }
+
     /// Sets both fans and verifies the result.
     fn set_fan(&mut self, reason: &str, level: u8) -> bool {
-        let mut result = Err(EcFailure("the EC kept its previous level".into()));
+        self.unfinished = true;
+        self.ours |= level & BIOS == 0;
+        let mut use_lock = true;
+        let mut problem = String::new();
         for attempt in 0..5 {
             if attempt > 0 {
                 self.ec.sleep_ms(300);
             }
-            result = self.locked(|engine| engine.write_level(level));
-            match result {
-                Ok([fan1, fan2]) if matches(level, fan1) => {
-                    self.snapshot.fan_ctrl = fan1;
-                    // Single-fan models may return anything for the second fan, so do not insist.
-                    if matches(level, fan2) || attempt >= 1 {
+            if use_lock && let Err(EcFailure(error)) = self.ec.lock() {
+                problem = error;
+                if level != BIOS {
+                    continue;
+                }
+                // Whoever has the lock does not give it back. A fan left at some fixed level is
+                // worse than disturbing them.
+                use_lock = false;
+            }
+            // Fan 1 last, so that it stays selected.
+            let [second, first] = [1, 0].map(|fan| self.write_level(fan, level));
+            if use_lock {
+                self.ec.unlock();
+            }
+
+            if let Ok(value) = first {
+                self.snapshot.fan_ctrl = value;
+            }
+            if let Ok(value) = second {
+                self.fan2_ctrl = value;
+            }
+            match (first, second) {
+                (Err(EcFailure(error)), _) | (_, Err(EcFailure(error))) => problem = error,
+                (Ok(first), Ok(second)) => {
+                    let ignore_second = !self.second_fan && attempt >= 1;
+                    if matches(level, first) && (matches(level, second) || ignore_second) {
+                        self.unfinished = false;
+                        self.ours = level & BIOS == 0;
                         break;
                     }
+                    problem = format!("the fans report {first:#04x} and {second:#04x}");
                 }
-                _ => {}
             }
         }
 
@@ -406,40 +468,23 @@ impl<E: Ec> Engine<E> {
             format!(" at {}", self.config.unit.format(t))
         });
         let description = smart::describe_level(level);
-        match result {
-            Ok([fan1, _]) if matches(level, fan1) => {
-                self.log(format!("{reason}: fan set to {description}{temp}"));
-                self.beep = true;
-                true
-            }
-            Ok([fan1, _]) => {
-                self.log(format!(
-                    "{reason}: setting fan to {description}{temp} FAILED, it reports {fan1:#04x}"
-                ));
-                false
-            }
-            Err(EcFailure(error)) => {
-                self.log(format!(
-                    "{reason}: setting fan to {description}{temp} FAILED: {error}"
-                ));
-                false
-            }
+        if self.unfinished {
+            self.log(format!(
+                "{reason}: setting fan to {description}{temp} FAILED: {problem}"
+            ));
+        } else {
+            self.log(format!("{reason}: fan set to {description}{temp}"));
+            self.beep = true;
         }
+        !self.unfinished
     }
 
-    /// Writes `level` to both fans and returns what they report afterwards.
-    fn write_level(&mut self, level: u8) -> Result<[u8; 2], EcFailure> {
-        let ec = &mut self.ec;
-        for fan in [0, 1] {
-            ec.write(reg::FAN_SELECT, fan)?;
-            ec.write(reg::FAN, level)?;
-            ec.sleep_ms(100);
-        }
-        let fan2 = ec.read(reg::FAN)?;
-        ec.write(reg::FAN_SELECT, 0)?;
-        ec.sleep_ms(100);
-        let fan1 = ec.read(reg::FAN)?;
-        Ok([fan1, fan2])
+    /// Returns what the fan reports afterwards.
+    fn write_level(&mut self, fan: u8, level: u8) -> Result<u8, EcFailure> {
+        self.ec.write(reg::FAN_SELECT, fan)?;
+        self.ec.write(reg::FAN, level)?;
+        self.ec.sleep_ms(100);
+        self.ec.read(reg::FAN)
     }
 
     fn read_sample(&mut self) -> Result<Sample, EcFailure> {
@@ -466,14 +511,15 @@ impl<E: Ec> Engine<E> {
     fn read_once(&mut self) -> Result<Sample, EcFailure> {
         let ec = &mut self.ec;
         let mut rpm = [0; 2];
+        let mut fan_ctrl = [0; 2];
         // Fan 1 last, so that it stays selected.
         for fan in [1u8, 0] {
             ec.write(reg::FAN_SELECT, fan)?;
             let lo = ec.read(reg::FAN_RPM_LO)?;
             let hi = ec.read(reg::FAN_RPM_HI)?;
             rpm[usize::from(fan)] = u16::from_le_bytes([lo, hi]);
+            fan_ctrl[usize::from(fan)] = ec.read(reg::FAN)?;
         }
-        let fan_ctrl = ec.read(reg::FAN)?;
 
         let mut temps = [0; SENSOR_COUNT];
         if self.config.use_twr {
@@ -502,7 +548,8 @@ impl<E: Ec> Engine<E> {
     fn update_snapshot(&mut self, sample: Sample) {
         let config = &self.config;
         let snapshot = &mut self.snapshot;
-        snapshot.fan_ctrl = sample.fan_ctrl;
+        [snapshot.fan_ctrl, self.fan2_ctrl] = sample.fan_ctrl;
+        self.second_fan |= (1..=MAX_RPM).contains(&sample.rpm[1]);
         for (shown, rpm) in snapshot.rpm.iter_mut().zip(sample.rpm) {
             if rpm <= MAX_RPM {
                 *shown = rpm;
@@ -572,6 +619,14 @@ fn agree(a: &Sample, b: &Sample) -> bool {
             .iter()
             .zip(&b.temps)
             .all(|(&a, &b)| a.abs_diff(b) <= 10)
+}
+
+fn start_mode(config: &Config) -> Mode {
+    match config.active {
+        2 => Mode::Smart,
+        3 => Mode::Manual,
+        _ => Mode::Bios,
+    }
 }
 
 /// In automatic mode the EC may use the lower bits for itself.

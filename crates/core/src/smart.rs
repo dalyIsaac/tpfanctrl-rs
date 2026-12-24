@@ -53,7 +53,8 @@ pub struct Input<'a> {
     pub full_speed_is_normal: bool,
 }
 
-/// Returns the index of the level to switch to, or `None` to leave the fan alone.
+/// Returns the index of the level to switch to, or `None` to stay with the last one. Without a last
+/// one there is always a result, unless there are no levels.
 pub fn decide(input: &Input) -> Option<usize> {
     let Input {
         levels,
@@ -81,7 +82,7 @@ pub fn decide(input: &Input) -> Option<usize> {
     };
 
     let level = levels.get(target)?;
-    if level.fan == current {
+    if level.fan == current && last.is_some() {
         return None;
     }
     if let Some(last) = last {

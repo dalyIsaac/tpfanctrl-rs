@@ -71,8 +71,10 @@ impl Interface {
 pub struct EcBus<P> {
     io: P,
     interface: Interface,
-    /// Whether a read has succeeded on `interface`. Writes are refused until then.
+    /// Whether the last read on `interface` succeeded. Writes check that first.
     verified: bool,
+    /// How many failed reads in a row it takes to try the other interface.
+    patience: u8,
     selected_fan: u8,
     overridden: [bool; 2],
 }
@@ -88,6 +90,7 @@ impl<P: PortIo> EcBus<P> {
             io,
             interface,
             verified: false,
+            patience: 1,
             selected_fan: 0,
             overridden: [false; 2],
         }
@@ -109,13 +112,17 @@ impl<P: PortIo> EcBus<P> {
     pub fn read(&mut self, register: u8) -> Result<u8, EcError> {
         let result = self.read_raw(register);
         match result {
-            Ok(_) => self.verified = true,
+            Ok(_) => {
+                self.verified = true;
+                // An interface that has worked is not given up because of a single timeout.
+                self.patience = 3;
+            }
             Err(_) => {
-                // Try the other port pair next time.
-                if self.io.supports(self.interface.other()) {
+                self.verified = false;
+                self.patience = self.patience.saturating_sub(1);
+                if self.patience == 0 && self.io.supports(self.interface.other()) {
                     self.interface = self.interface.other();
                 }
-                self.verified = false;
             }
         }
         result
@@ -127,7 +134,7 @@ impl<P: PortIo> EcBus<P> {
         }
         if !self.verified {
             // Never write to ports that have not proved to be an EC.
-            return Err(EcError::Timeout);
+            self.read(reg::FAN)?;
         }
         if register == reg::FAN_SELECT {
             // Only bit 0 selects the fan; the rest is the firmware's.
@@ -152,26 +159,28 @@ impl<P: PortIo> EcBus<P> {
     /// app disappears.
     pub fn restore_bios(&mut self) -> Result<(), EcError> {
         let mut result = Err(EcError::Timeout);
-        for _ in 0..5 {
-            result = self.try_restore_bios();
-            if result.is_ok() {
-                break;
+        for attempt in 0..5 {
+            if attempt > 0 {
+                self.io.sleep_ms(100);
             }
-            self.io.sleep_ms(100);
+            // One fan failing must not keep the other from being handed back.
+            let [second, first] = [1, 0].map(|fan| self.restore_fan(fan));
+            result = match (first, second) {
+                (Ok(true), Ok(true)) => return Ok(()),
+                // Models with one fan may report anything for the second.
+                (Ok(true), Ok(false)) if attempt >= 2 => return Ok(()),
+                (Err(error), _) | (_, Err(error)) => Err(error),
+                _ => Err(EcError::Timeout),
+            };
         }
         result
     }
 
-    fn try_restore_bios(&mut self) -> Result<(), EcError> {
-        self.read(reg::FAN)?;
-        for fan in [1, 0] {
-            self.write(reg::FAN_SELECT, fan)?;
-            self.write(reg::FAN, FAN_BIOS)?;
-        }
-        if self.read(reg::FAN)? & FAN_BIOS == 0 {
-            return Err(EcError::Timeout);
-        }
-        Ok(())
+    /// Returns whether the fan reports that the firmware is in control.
+    fn restore_fan(&mut self, fan: u8) -> Result<bool, EcError> {
+        self.write(reg::FAN_SELECT, fan)?;
+        self.write(reg::FAN, FAN_BIOS)?;
+        Ok(self.read(reg::FAN)? & FAN_BIOS != 0)
     }
 
     /// Reads 16 bytes through the two-way registers used by some older models (`UseTWR=1`).
@@ -435,10 +444,29 @@ mod tests {
     }
 
     #[test]
-    fn refuses_writes_before_an_ec_has_answered() {
-        let mut ec = EcBus::new(FakeEc::new(true, true));
+    fn finds_the_ec_before_the_first_write() {
+        let mut ec = EcBus::new(FakeEc::new(false, true));
         assert_eq!(ec.write(reg::FAN, 0), Err(EcError::Timeout));
-        assert!(ec.io().writes.is_empty());
+        assert!(ec.io().writes.is_empty(), "nothing answered on these ports");
+        ec.write(reg::FAN, 0).unwrap();
+        assert_eq!(ec.io().writes, [(reg::FAN, 0)]);
+    }
+
+    #[test]
+    fn single_timeouts_do_not_change_the_interface() {
+        let mut ec = EcBus::new(FakeEc::new(true, true));
+        ec.read(reg::TEMP0).unwrap();
+        ec.io().lpc = false;
+        assert!(ec.read(reg::TEMP0).is_err());
+        ec.io().lpc = true;
+        assert_eq!(ec.read(reg::TEMP0), Ok(47));
+        assert_eq!(ec.interface(), Interface::Lpc);
+        ec.io().lpc = false;
+        for _ in 0..3 {
+            assert!(ec.read(reg::TEMP0).is_err());
+        }
+        assert_eq!(ec.read(reg::TEMP0), Ok(47));
+        assert_eq!(ec.interface(), Interface::Acpi);
     }
 
     #[test]

@@ -9,7 +9,7 @@ use std::process::{Command, Stdio};
 use std::ptr::{null, null_mut};
 use std::time::{Duration, Instant};
 
-use tpfan_core::{Ec, EcFailure};
+use tpfan_core::watchdog::{self, GuardedEc, SharedLock, Watchdog};
 use tpfan_ec::{EcBus, EcError, Interface, PortIo};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Storage::FileSystem::{
@@ -18,16 +18,19 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::Services::*;
 use windows_sys::Win32::System::Threading::{
-    CREATE_NO_WINDOW, CreateMutexW, ReleaseMutex, WaitForSingleObject,
+    CREATE_NO_WINDOW, CreateMutexW, MUTEX_MODIFY_STATE, OpenMutexW, ReleaseMutex,
+    SYNCHRONIZATION_SYNCHRONIZE, WaitForSingleObject,
 };
 
 use super::{last_error, os_error, wide};
 use crate::args;
 use crate::controller::BoxedEc;
-use crate::watchdog::{self, GuardedBus, Watchdog};
 
 /// Names under which other hardware tools coordinate EC access.
 const EC_MUTEXES: [&str; 2] = ["Access_Thinkpad_EC", r"Global\Access_EC"];
+
+/// Others need them for milliseconds. We must be done within two seconds before a suspend.
+const MUTEX_TIMEOUT_MS: u32 = 500;
 
 const SERVICE_NAME: &str = "PawnIO";
 /// The second is deprecated, but some versions only have that one.
@@ -49,10 +52,12 @@ pub fn open_ec(force: bool) -> Result<BoxedEc, String> {
     if !force {
         check_machine()?;
     }
-    Ok(Box::new(PawnEc {
-        bus: GuardedBus::new(Ports::open()?, Watchdog::new(spawn_watchdog)),
-        mutexes: Mutexes::create(),
-    }))
+    let watchdog = Watchdog::new(spawn_watchdog);
+    Ok(Box::new(GuardedEc::new(
+        Ports::open()?,
+        watchdog,
+        Mutexes::create(),
+    )))
 }
 
 fn spawn_watchdog() -> io::Result<Box<dyn Write + Send>> {
@@ -320,14 +325,24 @@ impl PortIo for Ports {
 struct Mutex(HANDLE);
 
 // SAFETY: the handle may be used from any thread. Ownership of the mutex belongs to a thread, but
-// `Ec::lock` and `unlock` are always called by the controller thread.
+// `SharedLock` is only used by the thread that owns the EC.
 unsafe impl Send for Mutex {}
 
 impl Mutex {
     fn create(name: &str) -> Option<Self> {
         let name = wide(name);
         // SAFETY: the name is null-terminated.
-        let handle = unsafe { CreateMutexW(null(), 0, name.as_ptr()) };
+        let handle = unsafe {
+            match CreateMutexW(null(), 0, name.as_ptr()) {
+                // It exists, but whoever created it does not allow full access.
+                handle if handle.is_null() => OpenMutexW(
+                    SYNCHRONIZATION_SYNCHRONIZE | MUTEX_MODIFY_STATE,
+                    0,
+                    name.as_ptr(),
+                ),
+                handle => handle,
+            }
+        };
         (!handle.is_null()).then_some(Self(handle))
     }
 
@@ -335,7 +350,7 @@ impl Mutex {
         // An abandoned mutex (its owner crashed) is ours as well.
         // SAFETY: valid handle.
         matches!(
-            unsafe { WaitForSingleObject(self.0, 2000) },
+            unsafe { WaitForSingleObject(self.0, MUTEX_TIMEOUT_MS) },
             WAIT_OBJECT_0 | WAIT_ABANDONED
         )
     }
@@ -364,7 +379,9 @@ impl Mutexes {
                 .collect(),
         )
     }
+}
 
+impl SharedLock for Mutexes {
     /// Takes all of them or none.
     fn lock(&self) -> bool {
         for (i, mutex) in self.0.iter().enumerate() {
@@ -378,52 +395,6 @@ impl Mutexes {
 
     fn unlock(&self) {
         self.0.iter().for_each(Mutex::unlock);
-    }
-}
-
-struct PawnEc {
-    bus: GuardedBus<Ports>,
-    mutexes: Mutexes,
-}
-
-impl Ec for PawnEc {
-    fn read(&mut self, register: u8) -> Result<u8, EcFailure> {
-        self.bus.read(register)
-    }
-
-    fn write(&mut self, register: u8, value: u8) -> Result<(), EcFailure> {
-        self.bus.write(register, value)
-    }
-
-    fn read_twr(&mut self) -> Result<[u8; 16], EcFailure> {
-        self.bus.read_twr()
-    }
-
-    fn sleep_ms(&mut self, ms: u64) {
-        std::thread::sleep(Duration::from_millis(ms));
-    }
-
-    fn lock(&mut self) -> Result<(), EcFailure> {
-        self.bus.check_watchdog()?;
-        if self.mutexes.lock() {
-            Ok(())
-        } else {
-            Err(EcFailure("another program is using the EC".into()))
-        }
-    }
-
-    fn unlock(&mut self) {
-        self.mutexes.unlock();
-    }
-}
-
-impl Drop for PawnEc {
-    fn drop(&mut self) {
-        let locked = self.mutexes.lock();
-        self.bus.hand_back();
-        if locked {
-            self.mutexes.unlock();
-        }
     }
 }
 

@@ -6,7 +6,8 @@ mod theme;
 use std::cell::Cell;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{Sender, sync_channel};
+use std::time::Duration;
 
 use futures_channel::mpsc::UnboundedReceiver;
 use futures_util::StreamExt;
@@ -24,6 +25,9 @@ use chart::History;
 use theme::Theme;
 
 const LOG_LINES: usize = 200;
+
+/// Windows waits five seconds before it ends programs at logoff.
+pub const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(4);
 
 #[cfg_attr(not(windows), allow(dead_code))]
 pub enum UiEvent {
@@ -44,6 +48,16 @@ pub struct Options {
 pub fn run(options: Options, controller: Sender<Msg>, mut events: UnboundedReceiver<UiEvent>) {
     let app = gpui_platform::application().with_quit_mode(QuitMode::Explicit);
     app.run(move |cx: &mut App| {
+        // At logoff gpui ends the process right after this, so wait for the fan to be handed back.
+        let for_quit = controller.clone();
+        cx.on_app_quit(move |_| {
+            let (ack, done) = sync_channel(1);
+            let _ = for_quit.send(Msg::Shutdown(Some(ack)));
+            let _ = done.recv_timeout(SHUTDOWN_TIMEOUT);
+            async {}
+        })
+        .detach();
+
         let bounds = Bounds::centered(None, size(px(860.0), px(700.0)), cx);
         let window_options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),

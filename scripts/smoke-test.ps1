@@ -48,8 +48,25 @@ function Wait-Until($What, [scriptblock]$Condition) {
 }
 
 $config = Join-Path ([IO.Path]::GetTempPath()) 'smoke.ini'
-Set-Content $config "Active=2`nCycle=1`nLevel=30 1`nLevel=50 3`nLevel=70 7`nLevel2=40 1`n"
-$process = Start-Process $Exe -ArgumentList '--demo', '--config', "`"$config`"" -PassThru
+Set-Content $config "Active=2`nCycle=1`nLevel=30 1`nLevel=50 3`nLevel=70 7`nLevel2=40 1`nLog2File=1`n"
+$log = Join-Path (Split-Path (Resolve-Path $Exe)) 'TPFanControl.log'
+
+function Start-Demo {
+    Remove-Item $log -ErrorAction SilentlyContinue
+    $script:process = Start-Process $Exe -ArgumentList '--demo', '--config', "`"$config`"" -PassThru
+}
+
+function Assert-CleanExit($How) {
+    if (-not $process.WaitForExit(15000)) { throw "${How}: program did not end" }
+    if ($process.ExitCode -ne 0) { throw "${How}: exit code $($process.ExitCode)" }
+    if (-not (Select-String -Path $log -Pattern 'Exit: fan set to' -Quiet)) {
+        Get-Content $log
+        throw "${How}: the fan was not handed back"
+    }
+    Write-Host "ok: $How hands the fan back"
+}
+
+Start-Demo
 try {
     $toggle = [IntPtr]0x400                     # NIN_SELECT, as sent by a click on the icon
     $message = 0x8000                           # WM_APP
@@ -87,9 +104,21 @@ try {
     Wait-Until 'closing the window only hides it' { -not [Native]::IsWindowVisible($window) }
 
     [void][Native]::SendMessage($tray, 0x16, [IntPtr]1, [IntPtr]::Zero)          # WM_ENDSESSION
-    if (-not $process.WaitForExit(15000)) { throw 'Program did not end' }
-    if ($process.ExitCode -ne 0) { throw "Exit code $($process.ExitCode)" }
-    Write-Host 'ok: ends cleanly'
+    Assert-CleanExit 'logoff'
+
+    # gpui has a window of its own that ends the process at logoff. Ours may be told later.
+    foreach ($case in @(
+            @{ How = 'logoff, gpui first'; Class = 'Zed::PlatformWindow'; Message = 0x16 },
+            @{ How = 'taskkill'; Class = 'tpfanctrl-tray'; Message = 0x10 })) {
+        Start-Demo
+        Wait-Until 'fan is controlled' {
+            (Test-Path $log) -and (Select-String -Path $log -Pattern 'Smart: fan set' -Quiet)
+        }
+        $target = [Native]::FindWindow($case.Class, [NullString]::Value)
+        if ($target -eq 0) { throw "No window of class $($case.Class)" }
+        [void][Native]::SendMessage($target, $case.Message, [IntPtr]1, [IntPtr]::Zero)
+        Assert-CleanExit $case.How
+    }
 }
 finally {
     if (-not $process.HasExited) { $process.Kill() }

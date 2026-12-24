@@ -164,9 +164,9 @@ impl Config {
 
             match key.as_str() {
                 "active" => config.active = int().clamp(0, 3) as u8,
-                "manfanspeed" => match u8::try_from(int()) {
+                "manfanspeed" => match parse_fan(int()) {
                     Ok(level) => config.manual_level = level,
-                    Err(_) => warn(format!("ManFanSpeed must be 0-255, not {}", int())),
+                    Err(message) => warn(message),
                 },
                 "manmodeexit" => manual_exit = Some(int()),
                 "cycle" => config.cycle_secs = unsigned().clamp(1, 60),
@@ -262,7 +262,12 @@ impl Config {
         }
 
         if let Some(temp) = manual_exit {
-            config.manual_exit_temp = unit.to_celsius(temp);
+            // Like TPFanCtrl2: 80 is the usual value for °C, left in a file with °F.
+            config.manual_exit_temp = if temp == 80 {
+                temp
+            } else {
+                unit.to_celsius(temp)
+            };
         }
         if let Some(levels) = icon_levels {
             config.icon_levels = levels.map(|t| unit.to_celsius(t));
@@ -301,16 +306,20 @@ fn leading_ints(value: &str) -> Vec<i32> {
     }
 }
 
+/// Other values set reserved bits, or select a slower speed than the number suggests.
+fn parse_fan(fan: i32) -> Result<u8, String> {
+    match u8::try_from(fan) {
+        Ok(fan @ (0..=7 | FULL_SPEED | BIOS)) => Ok(fan),
+        _ => Err(format!("fan level {fan} is not 0-7, 64 or 128")),
+    }
+}
+
 fn parse_level(value: &str) -> Result<Level, String> {
     let ints = leading_ints(value);
     let [temp, fan, ref rest @ ..] = ints[..] else {
         return Err("a level needs a temperature and a fan level".into());
     };
-    // Other values set reserved bits, or select a slower speed than the number suggests.
-    let fan = match u8::try_from(fan) {
-        Ok(fan @ (0..=7 | FULL_SPEED | BIOS)) => fan,
-        _ => return Err(format!("fan level {fan} is not 0-7, 64 or 128")),
-    };
+    let fan = parse_fan(fan)?;
     let hyst = |i: usize| rest.get(i).copied().unwrap_or(0).max(0);
     Ok(Level {
         temp,
@@ -399,6 +408,20 @@ mod tests {
         assert_eq!(config.profiles.len(), 2);
         assert_eq!(config.unit, Unit::Celsius);
         assert_eq!(config.hotkeys, vec![]);
+    }
+
+    #[test]
+    fn manual_level_must_be_meaningful() {
+        let (config, warnings) = Config::parse("ManFanSpeed=8");
+        assert_eq!(config.manual_level, Config::default().manual_level);
+        assert_eq!(warnings.len(), 1);
+    }
+
+    #[test]
+    fn default_manual_exit_is_celsius_even_among_fahrenheit() {
+        assert_eq!(parse("Level=122 0\nManModeExit=80").manual_exit_temp, 80);
+        assert_eq!(parse("Level=122 0\nManModeExit=176").manual_exit_temp, 80);
+        assert_eq!(parse("Level=122 0\nManModeExit=158").manual_exit_temp, 70);
     }
 
     /// Excerpt from the file TPFanCtrl2 2.3.3 ships.

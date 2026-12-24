@@ -11,6 +11,7 @@ pub mod smart;
 pub mod startup;
 pub mod tray;
 pub mod units;
+pub mod watchdog;
 
 pub use config::Config;
 pub use engine::{Command, Ec, EcFailure, Engine, Mode, SensorReading, Snapshot};

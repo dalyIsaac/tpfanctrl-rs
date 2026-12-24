@@ -4,8 +4,6 @@ mod args;
 mod controller;
 mod platform;
 mod ui;
-#[cfg_attr(not(windows), allow(dead_code))]
-mod watchdog;
 
 use std::path::PathBuf;
 use std::sync::mpsc::channel;
@@ -36,16 +34,26 @@ fn main() {
         std::process::exit(if platform::run_watchdog() { 0 } else { 1 });
     }
     // The driver and scheduled tasks need administrator rights.
-    if !args.demo && platform::relaunch_elevated() {
-        return;
+    let options = args.to_options();
+    let action = match args.action {
+        Action::InstallStartup => Some(args::INSTALL_STARTUP),
+        Action::UninstallStartup => Some(args::UNINSTALL_STARTUP),
+        _ => None,
+    };
+    if !args.demo {
+        let mut options = options.clone();
+        options.extend(action.map(String::from));
+        if platform::relaunch_elevated(&options) {
+            return;
+        }
     }
     let result = match args.action {
-        Action::InstallStartup => platform::set_startup(true),
-        Action::UninstallStartup => platform::set_startup(false),
+        Action::InstallStartup => platform::install_startup(&options),
+        Action::UninstallStartup => platform::uninstall_startup(),
         _ => return run(args),
     };
     match result {
-        Ok(()) => platform::message("Done."),
+        Ok(text) => platform::message(&text),
         Err(error) => {
             platform::message(&error);
             std::process::exit(1);
@@ -66,7 +74,12 @@ fn run(args: Args) {
     let config_path = args
         .config
         .unwrap_or_else(|| exe_dir.join(config::FILE_NAME));
-    let (config, log) = controller::load_config(&config_path);
+    let (config, log) = controller::load_config(&config_path).unwrap_or_else(|e| {
+        (
+            controller::default_config(),
+            vec![format!("{e}; using defaults")],
+        )
+    });
 
     platform::set_priority(config.process_priority);
     let start_delay = platform::start_delay(&config);
