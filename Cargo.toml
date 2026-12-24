@@ -1,0 +1,23 @@
+[workspace]
+resolver = "3"
+members = ["crates/ec", "crates/core", "crates/app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/dalyisaac/tpfanctrl-rs"
+
+[workspace.dependencies]
+tpfan-ec = { path = "crates/ec" }
+tpfan-core = { path = "crates/core" }
+
+# Only for tests, which is why the default features (forking, timeouts) are not needed.
+proptest = { version = "1", default-features = false, features = ["std"] }
+
+[workspace.lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
+
+[profile.release]
+lto = "thin"
+strip = true

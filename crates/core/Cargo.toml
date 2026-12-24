@@ -1,0 +1,16 @@
+[package]
+name = "tpfan-core"
+description = "Platform-independent fan control logic"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+tpfan-ec.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

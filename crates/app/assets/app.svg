@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <rect width="256" height="256" rx="52" fill="#257de0"/>
+  <g fill="#ffffff">
+    <path id="b" d="M128 128C96 104 92 44 138 34C176 28 184 72 128 128Z"/>
+    <path transform="rotate(90 128 128)" d="M128 128C96 104 92 44 138 34C176 28 184 72 128 128Z"/>
+    <path transform="rotate(180 128 128)" d="M128 128C96 104 92 44 138 34C176 28 184 72 128 128Z"/>
+    <path transform="rotate(270 128 128)" d="M128 128C96 104 92 44 138 34C176 28 184 72 128 128Z"/>
+  </g>
+  <circle cx="128" cy="128" r="24" fill="#257de0"/>
+  <circle cx="128" cy="128" r="13" fill="#ffffff"/>
+</svg>
