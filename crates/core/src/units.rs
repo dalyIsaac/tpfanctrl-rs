@@ -47,6 +47,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn celsius_survives_a_round_trip() {
+        for unit in [Unit::Celsius, Unit::Fahrenheit] {
+            for temp in -50..200 {
+                let back = unit.to_celsius(unit.from_celsius(temp));
+                assert!((temp - back).abs() <= 1, "{temp} {back}");
+            }
+        }
+    }
+
+    #[test]
     fn converts_both_ways() {
         assert_eq!(Unit::Fahrenheit.from_celsius(60), 140);
         assert_eq!(Unit::Fahrenheit.to_celsius(140), 60);

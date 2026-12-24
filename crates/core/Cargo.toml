@@ -8,3 +8,9 @@ repository.workspace = true
 
 [dependencies]
 tpfan-ec.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

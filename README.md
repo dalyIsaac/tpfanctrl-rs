@@ -61,7 +61,10 @@ configuration*, then *Reload*. Changes to the window and process priority need a
 - Each profile uses its own hysteresis values. TPFanCtrl2 keeps those of the first.
 - Fan levels in curves must be 0-7, 64 or 128; others are skipped with a warning in the log.
 - If no sensor delivers a temperature, that counts as a read error and not as 0 °C.
-- After too many read errors the program stays open in BIOS mode instead of exiting.
+- After too many read errors, or about a minute of them, the program stays open in BIOS mode instead
+  of exiting.
+- A level that waits for its `hystUp` does not keep the fan from the levels below it. TPFanCtrl2 can
+  leave the fan off in that case. Of several levels for the same temperature, the last one counts.
 - Not included: Bluetooth switch, slim window (`SlimDialog`), and the named pipe for the separate
   `TPFCIcon` program.
 
@@ -76,6 +79,7 @@ configuration*, then *Reload*. Changes to the window and process priority need a
 
 ```sh
 cargo test --workspace
+cargo kani -p tpfan-core && cargo kani -p tpfan-ec  # optional, needs Kani
 cargo run -p tpfanctrl -- --demo
 ```
 
@@ -85,6 +89,19 @@ for work on the UI.
 
 CI builds and tests everything on Windows, tries the PawnIO client with the real driver, and
 operates the real window and tray icon in demo mode. Pushing a tag like `v0.1.0` creates a release.
+
+Beyond ordinary tests, there are two kinds of checks for the parts that matter for safety:
+
+- Proofs with [Kani](https://model-checking.github.io/kani/), which cover all inputs within the stated
+  bounds. For the EC protocol: only the two fan registers are ever written, the firmware's bits in
+  them are kept, and a fan at a level of ours is never taken for one the firmware controls, even if
+  port accesses fail or writes get lost. For curves of up to four levels: the fan is never slower than
+  a rising curve demands, and does not go back and forth at a constant temperature.
+- Properties tested with [proptest](https://proptest-rs.github.io/proptest/): random sequences of
+  temperatures, commands, EC faults and watchdog crashes against a simulated EC with two fans. The
+  fan must never be left without someone to hand it back, and must recover once the faults end.
+
+Both rely on a model of the EC. They do not show that a real one behaves like it.
 
 ### Safety
 

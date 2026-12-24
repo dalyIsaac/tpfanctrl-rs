@@ -146,8 +146,11 @@ pub struct Engine<E> {
     /// the mode was entered.
     unfinished: bool,
     fan2_ctrl: u8,
-    /// A second fan has been seen turning. Models with one fan may report any level for the other.
-    second_fan: bool,
+    /// For how many cycles in a row a second fan seems to turn. Models with one fan may report
+    /// anything for the other.
+    second_fan_cycles: u8,
+    /// Do not clear the fault before the user changes something.
+    keep_fault: bool,
     /// Effective mode in the previous cycle.
     previous: Option<Mode>,
     log: Vec<String>,
@@ -170,7 +173,8 @@ impl<E: Ec> Engine<E> {
             ours: false,
             unfinished: false,
             fan2_ctrl: 0,
-            second_fan: false,
+            second_fan_cycles: 0,
+            keep_fault: false,
             previous: None,
             log: vec![],
             beep: false,
@@ -218,6 +222,7 @@ impl<E: Ec> Engine<E> {
             }
             Command::Reload(config) => {
                 self.config = *config;
+                self.keep_fault = false;
                 if self.snapshot.read_only {
                     self.snapshot.mode = start_mode(&self.config);
                 }
@@ -228,6 +233,15 @@ impl<E: Ec> Engine<E> {
             _ if self.snapshot.read_only => {
                 self.log("Ignored: Active=0 only allows monitoring");
             }
+            command => {
+                self.keep_fault = false;
+                self.change_mode(command);
+            }
+        }
+    }
+
+    fn change_mode(&mut self, command: Command) {
+        match command {
             Command::SetMode(mode) => self.set_mode(mode),
             Command::SetProfile(profile) => self.set_profile(profile),
             Command::SetManual(level) => {
@@ -235,6 +249,7 @@ impl<E: Ec> Engine<E> {
                 self.set_mode(Mode::Manual);
             }
             Command::Hotkey(action) => self.hotkey(action),
+            Command::Lid { .. } | Command::Suspend { .. } | Command::Reload(_) => {}
         }
     }
 
@@ -318,6 +333,11 @@ impl<E: Ec> Engine<E> {
         self.snapshot.read_only && !self.ours || self.set_fan("Exit", BIOS)
     }
 
+    /// Once this has been established, it stays: a fan that is off must not be forgotten.
+    fn has_second_fan(&self) -> bool {
+        self.second_fan_cycles >= 3
+    }
+
     fn held(&self) -> bool {
         self.lid_closed || self.suspended
     }
@@ -335,16 +355,20 @@ impl<E: Ec> Engine<E> {
         self.snapshot.read_errors = errors;
         self.log(format!("Reading the EC failed ({errors}): {reason}"));
 
-        if errors > self.config.max_read_errors {
+        // The fan must not stay at a fixed level for minutes, whatever the length of a cycle.
+        let in_a_minute = (60 / self.config.cycle_secs.max(1)).max(2) as u32;
+        let limit = self.config.max_read_errors.min(in_a_minute);
+        if errors > limit {
             if self.snapshot.mode != Mode::Bios {
                 self.set_mode(Mode::Bios);
                 self.snapshot.fault = Some(format!(
                     "Switched to BIOS mode after {errors} read errors: {reason}"
                 ));
+                self.keep_fault = true;
             } else if self.snapshot.fault.is_none() {
                 self.snapshot.fault = Some(format!("Cannot read the EC: {reason}"));
             }
-            let first = errors == self.config.max_read_errors + 1;
+            let first = errors == limit + 1;
             // From then on, `tick` keeps trying if necessary.
             if !self.snapshot.read_only && first {
                 self.set_fan("Read errors", BIOS);
@@ -368,6 +392,7 @@ impl<E: Ec> Engine<E> {
             self.unfinished |= mode != Mode::Bios;
         }
         if self.snapshot.read_only {
+            self.snapshot.fault = None;
             return;
         }
 
@@ -376,10 +401,11 @@ impl<E: Ec> Engine<E> {
             Mode::Manual => self.ensure_fan("Manual", self.snapshot.manual_level),
             Mode::Smart => self.smart(),
         };
-        if ok {
-            self.snapshot.fault = None;
-        } else {
+        if !ok {
             self.snapshot.fault = Some("The EC did not accept the fan level".into());
+            self.keep_fault = false;
+        } else if !self.keep_fault {
+            self.snapshot.fault = None;
         }
     }
 
@@ -415,7 +441,7 @@ impl<E: Ec> Engine<E> {
     fn ensure_fan(&mut self, reason: &str, level: u8) -> bool {
         let done = !self.unfinished
             && matches(level, self.snapshot.fan_ctrl)
-            && (!self.second_fan || matches(level, self.fan2_ctrl));
+            && (!self.has_second_fan() || matches(level, self.fan2_ctrl));
         done || self.set_fan(reason, level)
     }
 
@@ -453,7 +479,7 @@ impl<E: Ec> Engine<E> {
             match (first, second) {
                 (Err(EcFailure(error)), _) | (_, Err(EcFailure(error))) => problem = error,
                 (Ok(first), Ok(second)) => {
-                    let ignore_second = !self.second_fan && attempt >= 1;
+                    let ignore_second = !self.has_second_fan() && attempt >= 1;
                     if matches(level, first) && (matches(level, second) || ignore_second) {
                         self.unfinished = false;
                         self.ours = level & BIOS == 0;
@@ -547,9 +573,14 @@ impl<E: Ec> Engine<E> {
 
     fn update_snapshot(&mut self, sample: Sample) {
         let config = &self.config;
+        if (1..=MAX_RPM).contains(&sample.rpm[1]) {
+            self.second_fan_cycles = self.second_fan_cycles.saturating_add(1);
+        } else if !self.has_second_fan() {
+            self.second_fan_cycles = 0;
+        }
+
         let snapshot = &mut self.snapshot;
         [snapshot.fan_ctrl, self.fan2_ctrl] = sample.fan_ctrl;
-        self.second_fan |= (1..=MAX_RPM).contains(&sample.rpm[1]);
         for (shown, rpm) in snapshot.rpm.iter_mut().zip(sample.rpm) {
             if rpm <= MAX_RPM {
                 *shown = rpm;
@@ -881,6 +912,29 @@ mod tests {
         e.ec().broken = false;
         e.tick();
         assert_eq!(e.ec().fans, [BIOS, BIOS], "retried once the EC is back");
+        assert!(e.snapshot().fault.is_some(), "says why the mode changed");
+        e.handle(Command::SetMode(Mode::Smart));
+        e.tick();
+        assert_eq!(e.snapshot().fault, None);
+    }
+
+    #[test]
+    fn long_cycles_do_not_wait_for_many_read_errors() {
+        let mut e = engine(65, "Cycle=60");
+        e.tick();
+        e.ec().broken = true;
+        (0..3).for_each(|_| e.tick());
+        assert_eq!(e.snapshot().mode, Mode::Bios);
+    }
+
+    #[test]
+    fn faults_end_while_only_monitoring() {
+        let mut e = engine(65, "Active=0\nMaxReadErrors=0");
+        e.ec().broken = true;
+        e.tick();
+        assert!(e.snapshot().fault.is_some());
+        e.ec().broken = false;
+        e.tick();
         assert_eq!(e.snapshot().fault, None);
     }
 

@@ -1,6 +1,7 @@
 //! "Smart" mode: picks a fan level from the temperature.
 //!
-//! The rules are those of TPFanCtrl2. A level is entered as soon as its temperature is reached and
+//! The rules are those of TPFanCtrl2, except that a level held back by `hyst_up` does not affect the
+//! levels below it. A level is entered as soon as its temperature is reached and
 //! left only once the temperature is down to a lower level's threshold, so there is a natural
 //! hysteresis of one step even with `hyst_up` and `hyst_down` at zero.
 
@@ -70,15 +71,26 @@ pub fn decide(input: &Input) -> Option<usize> {
         last.is_none() || (current > 7 && !(current == FULL_SPEED && full_speed_is_normal));
     let baseline = if restart { 0 } else { current };
 
+    // A level still held back by its `hyst_up` must not keep us from the ones below it.
+    let needed = |l: &Level| match last {
+        Some(_) if l.fan > baseline => l.temp + l.hyst_up,
+        _ => l.temp,
+    };
     let up = levels
         .iter()
-        .rposition(|l| temp >= l.temp && l.fan >= baseline);
+        .rposition(|l| temp >= needed(l) && l.fan >= baseline);
     let target = match up {
         Some(index) => index,
         None if restart => 0,
-        None => levels
-            .iter()
-            .position(|l| temp <= l.temp && l.fan < baseline)?,
+        None => {
+            let slower = |l: &Level| temp <= l.temp && l.fan < baseline;
+            let first = levels.iter().position(slower)?;
+            // Of several levels for exactly this temperature, the last one counts, as above.
+            levels
+                .iter()
+                .rposition(|l| temp == l.temp && slower(l))
+                .unwrap_or(first)
+        }
     };
 
     let level = levels.get(target)?;
@@ -95,6 +107,9 @@ pub fn decide(input: &Input) -> Option<usize> {
     }
     Some(target)
 }
+
+#[cfg(kani)]
+mod proofs;
 
 #[cfg(test)]
 mod tests {
@@ -163,6 +178,20 @@ mod tests {
         let mut levels = LEVELS;
         levels[2].hyst_up = 5;
         assert_eq!(follow(&levels, true, &[60, 70, 74, 75]), [1, 1, 1, 2]);
+    }
+
+    #[test]
+    fn hyst_up_does_not_hold_back_lower_levels() {
+        let mut levels = LEVELS;
+        levels[3].hyst_up = 8;
+        assert_eq!(follow(&levels, true, &[45, 86, 88, 85]), [0, 2, 4, 4]);
+    }
+
+    /// Found by the proof `is_never_too_slow`.
+    #[test]
+    fn last_of_equal_temperatures_counts() {
+        let levels = [Level::new(60, 0), Level::new(60, 4), Level::new(80, 7)];
+        assert_eq!(follow(&levels, true, &[80, 60, 60, 59]), [7, 4, 4, 0]);
     }
 
     #[test]

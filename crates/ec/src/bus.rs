@@ -30,6 +30,8 @@ pub enum EcError {
     Timeout,
     /// The register or value is not on the fan-control allowlist.
     Denied,
+    /// The EC took a write, but did not act on it.
+    Ignored,
     /// The driver refused a port access. Contains the operating system's error code.
     Port(u32),
 }
@@ -75,8 +77,12 @@ pub struct EcBus<P> {
     verified: bool,
     /// How many failed reads in a row it takes to try the other interface.
     patience: u8,
-    selected_fan: u8,
+    /// `None` if a selection has failed halfway.
+    selected_fan: Option<u8>,
+    /// Whether each fan may be at a level other than the firmware's because of us.
     overridden: [bool; 2],
+    /// Whether each fan was told to follow the firmware since, but has not confirmed that yet.
+    released: [bool; 2],
 }
 
 impl<P: PortIo> EcBus<P> {
@@ -91,8 +97,9 @@ impl<P: PortIo> EcBus<P> {
             interface,
             verified: false,
             patience: 1,
-            selected_fan: 0,
+            selected_fan: None,
             overridden: [false; 2],
+            released: [false; 2],
         }
     }
 
@@ -104,7 +111,8 @@ impl<P: PortIo> EcBus<P> {
         &mut self.io
     }
 
-    /// Whether a fan was last told to do something other than follow the firmware.
+    /// Whether a fan may still be at a level we have set. Writing [`FAN_BIOS`] is not enough to
+    /// change that: the EC must also report it when [`reg::FAN`] is read afterwards.
     pub fn is_overridden(&self) -> bool {
         self.overridden[0] || self.overridden[1]
     }
@@ -112,7 +120,14 @@ impl<P: PortIo> EcBus<P> {
     pub fn read(&mut self, register: u8) -> Result<u8, EcError> {
         let result = self.read_raw(register);
         match result {
-            Ok(_) => {
+            Ok(value) => {
+                if register == reg::FAN
+                    && value & FAN_BIOS != 0
+                    && let Some(fan) = self.selected_fan.map(usize::from)
+                    && self.released[fan]
+                {
+                    self.overridden[fan] = false;
+                }
                 self.verified = true;
                 // An interface that has worked is not given up because of a single timeout.
                 self.patience = 3;
@@ -137,22 +152,42 @@ impl<P: PortIo> EcBus<P> {
             self.read(reg::FAN)?;
         }
         if register == reg::FAN_SELECT {
-            // Only bit 0 selects the fan; the rest is the firmware's.
-            let current = self.read(register)?;
-            let wanted = current & !1 | value;
-            if wanted != current {
-                self.write_raw(register, wanted)?;
+            return self.select_fan(value);
+        }
+        if self.selected_fan.is_none() {
+            self.select_fan(0)?;
+        }
+        let fan = usize::from(self.selected_fan.unwrap_or(0));
+        let release = value & FAN_BIOS != 0;
+        // Even a write that fails may have landed.
+        self.released[fan] = release;
+        self.overridden[fan] |= !release;
+        self.write_raw(register, value)
+    }
+
+    /// Success means that two readings agree on the selection: a level that goes to the wrong fan
+    /// would look right when it is read back.
+    fn select_fan(&mut self, fan: u8) -> Result<(), EcError> {
+        self.selected_fan = None;
+        for attempt in 0..4 {
+            let current = self.read(reg::FAN_SELECT)?;
+            if current & 1 == fan {
+                if self.read(reg::FAN_SELECT)? & 1 == fan {
+                    self.selected_fan = Some(fan);
+                    return Ok(());
+                }
+            } else if attempt < 3 {
+                // Only bit 0 selects the fan; the rest is the firmware's.
+                self.write_raw(reg::FAN_SELECT, current & !1 | fan)?;
             }
-            self.selected_fan = value;
+        }
+        if fan == 1 && !self.overridden[1] {
+            // Some models with one fan do not keep the bit. What is meant for the second fan then
+            // goes to the first, which does no harm.
+            self.selected_fan = Some(0);
             return Ok(());
         }
-        let result = self.write_raw(register, value);
-        let overrides = value & FAN_BIOS == 0;
-        // A failed write may still have landed, so only a success clears the flag.
-        if overrides || result.is_ok() {
-            self.overridden[usize::from(self.selected_fan)] = overrides;
-        }
-        result
+        Err(EcError::Ignored)
     }
 
     /// Hands both fans back to the firmware. Retries, as this is the last line of defence when the
@@ -168,9 +203,12 @@ impl<P: PortIo> EcBus<P> {
             result = match (first, second) {
                 (Ok(true), Ok(true)) => return Ok(()),
                 // Models with one fan may report anything for the second.
-                (Ok(true), Ok(false)) if attempt >= 2 => return Ok(()),
+                (Ok(true), Ok(false)) if attempt == 4 => {
+                    self.overridden[1] = false;
+                    return Ok(());
+                }
                 (Err(error), _) | (_, Err(error)) => Err(error),
-                _ => Err(EcError::Timeout),
+                _ => Err(EcError::Ignored),
             };
         }
         result
@@ -273,6 +311,9 @@ impl<P: PortIo> EcBus<P> {
         Err(EcError::Timeout)
     }
 }
+
+#[cfg(kani)]
+mod proofs;
 
 #[cfg(test)]
 mod tests {
@@ -492,9 +533,12 @@ mod tests {
         ec.write(reg::FAN, 3).unwrap();
         ec.write(reg::FAN_SELECT, 0).unwrap();
         ec.write(reg::FAN, FAN_BIOS).unwrap();
+        ec.read(reg::FAN).unwrap();
         assert!(ec.is_overridden(), "fan 2 is still overridden");
         ec.write(reg::FAN_SELECT, 1).unwrap();
         ec.write(reg::FAN, FAN_BIOS).unwrap();
+        assert!(ec.is_overridden(), "not confirmed yet");
+        ec.read(reg::FAN).unwrap();
         assert!(!ec.is_overridden());
     }
 

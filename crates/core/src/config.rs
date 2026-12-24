@@ -301,10 +301,11 @@ fn leading_ints(value: &str) -> Vec<i32> {
             return ints;
         }
         let (number, tail) = rest.split_at(sign + digits);
-        let Ok(number) = number.parse() else {
+        let Ok(number) = number.parse::<i64>() else {
             return ints;
         };
-        ints.push(number);
+        // Nothing sensible is larger, and calculations with these cannot overflow.
+        ints.push(number.clamp(-1_000_000, 1_000_000) as i32);
         rest = tail.trim_start();
     }
 }
@@ -392,6 +393,49 @@ fn parse_hotkey(value: &str) -> Option<(u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
+
+    /// Lines with real keys and values that are more or less wrong.
+    fn odd_file() -> impl Strategy<Value = String> {
+        let keys = include_str!("../../../TPFanControl.ini")
+            .lines()
+            .filter_map(|line| line.trim_start_matches('/').split_once('='))
+            .map(|(key, _)| key.to_string())
+            .collect::<Vec<_>>();
+        let value = prop_oneof!["[-0-9 ]{0,30}", "(-?[0-9]{1,3} ){1,4}", ".{0,10}"];
+        let line = (prop::sample::select(keys), value).prop_map(|(k, v)| format!("{k}={v}"));
+        prop::collection::vec(prop_oneof![9 => line, 1 => ".{0,30}"], 0..40)
+            .prop_map(|lines| lines.join("\n"))
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            cases: 2000,
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        })]
+
+        #[test]
+        fn whatever_the_file_the_configuration_is_usable(text in odd_file()) {
+            let (config, _) = Config::parse(&text);
+            let fan_ok = |fan| matches!(fan, 0..=7 | FULL_SPEED | BIOS);
+            prop_assert!(fan_ok(config.manual_level));
+            prop_assert!((1..=60).contains(&config.cycle_secs));
+            prop_assert!((1..=2).contains(&config.profiles.len()));
+            for profile in &config.profiles {
+                prop_assert!(!profile.levels.is_empty());
+                prop_assert!(profile.levels.is_sorted_by_key(|l| l.temp));
+                for level in &profile.levels {
+                    prop_assert!(fan_ok(level.fan) && level.hyst_up >= 0 && level.hyst_down >= 0);
+                    // None of these overflows.
+                    let _ = config.unit.from_celsius(level.temp + level.hyst_up - level.hyst_down);
+                }
+            }
+            for offset in config.sensor_offsets {
+                let _ = config.unit.from_celsius(offset.apply(127));
+            }
+        }
+    }
 
     fn parse(text: &str) -> Config {
         let (config, warnings) = Config::parse(text);

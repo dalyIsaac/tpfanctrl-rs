@@ -6,6 +6,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use tpfan_core::config::Config;
@@ -141,7 +142,8 @@ where
                 if let Some((frequency, duration)) = self.config.beep
                     && engine.take_beep()
                 {
-                    platform::beep(frequency, duration);
+                    // This takes as long as the sound.
+                    thread::spawn(move || platform::beep(frequency, duration));
                 }
                 let snapshot = engine.snapshot().clone();
                 if self.config.log_to_csv && snapshot.ready {
@@ -261,7 +263,6 @@ mod tests {
     use super::*;
     use std::sync::mpsc::{Sender, channel, sync_channel};
     use std::sync::{Mutex, atomic::AtomicUsize, atomic::Ordering};
-    use std::thread;
     use tpfan_core::sim::SimEc;
     use tpfan_core::{EcFailure, Mode};
 

@@ -23,6 +23,27 @@ jobs:
       - run: cargo clippy -p tpfan-ec -p tpfan-core --all-targets --locked
       - run: cargo test -p tpfan-ec -p tpfan-core --locked
 
+  proofs:
+    name: Proofs
+    runs-on: ubuntu-latest
+    env:
+      KANI_VERSION: 0.69.0
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/cache@v5
+        with:
+          path: |
+            ~/.kani
+            ~/.cargo/bin/kani
+            ~/.cargo/bin/cargo-kani
+          key: kani-${{ env.KANI_VERSION }}
+      - name: Install Kani
+        run: |
+          cargo kani --version || cargo install --locked kani-verifier --version "$KANI_VERSION"
+          cargo kani setup
+      - run: cargo kani -p tpfan-core -j --output-format terse
+      - run: cargo kani -p tpfan-ec -j --output-format terse
+
   test:
     name: Windows tests
     runs-on: windows-latest
@@ -118,7 +139,7 @@ jobs:
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [core, test, package]
+    needs: [core, proofs, test, package]
     runs-on: ubuntu-latest
     permissions:
       contents: write
