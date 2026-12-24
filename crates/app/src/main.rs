@@ -4,6 +4,8 @@ mod args;
 mod controller;
 mod platform;
 mod ui;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod watchdog;
 
 use std::path::PathBuf;
 use std::sync::mpsc::channel;
@@ -29,6 +31,9 @@ fn main() {
     if args.action == Action::Help {
         platform::message(args::USAGE);
         return;
+    }
+    if args.action == Action::Watchdog {
+        std::process::exit(if platform::run_watchdog() { 0 } else { 1 });
     }
     // The driver and scheduled tasks need administrator rights.
     if !args.demo && platform::relaunch_elevated() {

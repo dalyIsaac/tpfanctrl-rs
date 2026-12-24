@@ -28,6 +28,10 @@ pub fn open_ec(_: bool) -> Result<BoxedEc, String> {
     Err(UNSUPPORTED.into())
 }
 
+pub fn run_watchdog() -> bool {
+    false
+}
+
 pub fn set_startup(_: bool) -> Result<(), String> {
     Err(UNSUPPORTED.into())
 }

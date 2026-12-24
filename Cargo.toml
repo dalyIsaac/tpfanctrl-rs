@@ -1,8 +1,6 @@
 [workspace]
 resolver = "3"
 members = ["crates/ec", "crates/core", "crates/app"]
-# The kernel driver needs panic=abort and its own linker flags, so it is built on its own.
-exclude = ["driver"]
 
 [workspace.package]
 version = "0.1.0"

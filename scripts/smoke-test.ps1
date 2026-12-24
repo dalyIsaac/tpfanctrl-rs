@@ -94,3 +94,21 @@ try {
 finally {
     if (-not $process.HasExited) { $process.Kill() }
 }
+
+function Start-Watchdog([byte]$State) {
+    $info = New-Object Diagnostics.ProcessStartInfo $Exe, '--watchdog'
+    $info.UseShellExecute = $false
+    $info.RedirectStandardInput = $true
+    $watchdog = [Diagnostics.Process]::Start($info)
+    $watchdog.StandardInput.BaseStream.WriteByte($State)
+    $watchdog.StandardInput.Close()
+    $watchdog
+}
+$watchdog = Start-Watchdog 0
+if (-not $watchdog.WaitForExit(10000)) { $watchdog.Kill(); throw 'Watchdog did not end' }
+if ($watchdog.ExitCode -ne 0) { throw "Watchdog exit code $($watchdog.ExitCode)" }
+Write-Host 'ok: watchdog ends if the fan was handed back'
+$watchdog = Start-Watchdog 1
+if ($watchdog.WaitForExit(4000)) { throw 'Watchdog gave up although it cannot have reached a fan' }
+$watchdog.Kill()
+Write-Host 'ok: watchdog keeps trying if the fan was not handed back'

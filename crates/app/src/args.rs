@@ -11,6 +11,9 @@ Usage: tpfanctrl [options]
   --uninstall-startup  Undo --install-startup
   --help               Show this text";
 
+/// Internal: run as the second process described in `watchdog.rs`.
+pub const WATCHDOG: &str = "--watchdog";
+
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Args {
     pub demo: bool,
@@ -27,6 +30,7 @@ pub enum Action {
     InstallStartup,
     UninstallStartup,
     Help,
+    Watchdog,
 }
 
 impl Args {
@@ -44,6 +48,7 @@ impl Args {
                 }
                 "--install-startup" => parsed.action = Action::InstallStartup,
                 "--uninstall-startup" => parsed.action = Action::UninstallStartup,
+                WATCHDOG => parsed.action = Action::Watchdog,
                 "--help" | "-h" | "/?" => parsed.action = Action::Help,
                 other => return Err(format!("Unknown option {other}")),
             }

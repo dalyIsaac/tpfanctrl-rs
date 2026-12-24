@@ -1,6 +1,6 @@
 [package]
 name = "tpfan-ec"
-description = "ThinkPad embedded controller protocol, shared by the kernel driver and the app"
+description = "ThinkPad embedded controller protocol"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

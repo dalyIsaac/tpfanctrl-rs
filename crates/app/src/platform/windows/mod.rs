@@ -1,8 +1,8 @@
-mod driver;
+mod pawnio;
 mod system;
 mod tray;
 
-pub use driver::open_ec;
+pub use pawnio::{open_ec, run_watchdog};
 pub use system::*;
 pub use tray::Tray;
 

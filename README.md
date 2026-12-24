@@ -1,8 +1,9 @@
 # tpfanctrl
 
 Fan control for ThinkPads on Windows 10 and 11 (x64). A Rust port of
-[TPFanCtrl2](https://github.com/Shuzhengz/TPFanCtrl2) that needs no TVicPort or any other
-third-party driver.
+[TPFanCtrl2](https://github.com/Shuzhengz/TPFanCtrl2) that works with Secure Boot and memory
+integrity turned on. Instead of TVicPort it uses [PawnIO](https://pawnio.eu), a signed open-source
+driver.
 
 ![Main window](docs/screenshot.png)
 
@@ -12,58 +13,32 @@ third-party driver.
 - **Dual-fan models** are supported.
 - **Compatible with your `TPFanControl.ini`.**
 - **Fails safe**: the fan goes back to the firmware on exit, when the lid closes, on suspend, after
-  repeated read errors, and, because the driver takes care of it, even if the program crashes.
+  repeated read errors, and, thanks to a small second process, if the program crashes.
 
 > [!WARNING]
 > Controlling the fan yourself can overheat your laptop. Use this at your own risk.
 
 > [!IMPORTANT]
-> The kernel driver has not been run on real hardware yet. Automated tests cover its logic, but not
-> the driver running in Windows. Start with `Active=0` in `TPFanControl.ini`, which never changes
-> the fan, and check that the temperatures are plausible.
+> This has not been run on a real ThinkPad yet. Start with `Active=0` in `TPFanControl.ini`, which
+> never changes the fan, and check that the temperatures are plausible.
 
 To look around without a ThinkPad or the driver, run `tpfanctrl.exe --demo`.
 
-## Installing the driver
+## Installing
+
+1. Install PawnIO from [pawnio.eu](https://pawnio.eu), or with
+
+   ```powershell
+   winget install namazso.PawnIO
+   ```
+
+2. Extract the release to a folder that only administrators can write to, such as
+   `C:\Program Files\tpfanctrl`. Keep the two `.bin` files next to `tpfanctrl.exe`.
+3. Start `tpfanctrl.exe`. Exit the original TPFanControl first; only one of them can run.
 
 Fan and temperature sensors are connected to the embedded controller (EC), which only kernel code
-can access. That was TVicPort's job; here it is `tpfan_ec.sys`, a driver of a few kilobytes from
-the [`driver`](driver) directory. The program loads it on start and removes it on exit.
-
-**Windows only loads drivers signed through Microsoft**, which requires a paid certificate. This
-driver has no such signature, so Windows must be in *test-signing mode* to load it.
-
-What that means:
-
-- Windows then loads *any* self-signed driver that an administrator installs. This weakens your
-  protection against malware.
-- Secure Boot must be off. Some games with anti-cheat software will not start.
-- If you use BitLocker, **have your recovery key at hand** before changing Secure Boot, as Windows
-  may ask for it.
-
-If you accept this:
-
-1. Extract the release to a folder that only administrators can write to, such as
-   `C:\Program Files\tpfanctrl`.
-2. Turn off Secure Boot in the BIOS setup.
-3. In PowerShell as administrator, in that folder, sign the driver:
-
-   ```powershell
-   powershell -ExecutionPolicy Bypass -File .\sign-driver.ps1
-   ```
-
-4. Turn on test-signing mode, then restart:
-
-   ```powershell
-   bcdedit /set testsigning on
-   ```
-
-5. Start `tpfanctrl.exe`. Exit the original TPFanControl first; only one of them can run.
-
-To undo it, run `bcdedit /set testsigning off`, restart, and turn Secure Boot back on.
-
-If you have a signing certificate accepted by Microsoft, sign `tpfan_ec.sys` with that instead and
-skip all of the above.
+can access. PawnIO does that by running small signed modules, the `.bin` files, which only give
+access to the ports of the EC.
 
 ## Using it
 
@@ -95,32 +70,32 @@ restart.
 
 | Path | |
 | --- | --- |
-| `crates/ec` | EC protocol and driver interface. `no_std`, shared by driver and app |
+| `crates/ec` | EC protocol |
 | `crates/core` | Configuration, fan logic, tray content, simulator. No OS or UI code |
-| `crates/app` | The program: [GPUI](https://gpui.rs) window, tray icon, driver client |
-| `driver` | The kernel driver. Built separately; needs neither WDK nor Visual Studio |
+| `crates/app` | The program: [GPUI](https://gpui.rs) window, tray icon, PawnIO client, watchdog |
+| `pawnio` | The signed PawnIO modules |
 
 ```sh
 cargo test --workspace
 cargo run -p tpfanctrl -- --demo
-cd driver && cargo build --release
 ```
 
-The driver file is `driver/target/x86_64-pc-windows-msvc/release/tpfan_ec.exe`; rename it to
-`tpfan_ec.sys` and put it next to `tpfanctrl.exe`. The app builds on Windows with the Visual Studio
-C++ tools. It also runs on Linux, in demo mode only, for work on the UI.
+To run your own build with real hardware, copy the files from `pawnio` next to `tpfanctrl.exe`. The
+app builds on Windows with the Visual Studio C++ tools. It also runs on Linux, in demo mode only,
+for work on the UI.
 
-CI builds and tests everything on Windows, compares the driver's structures with Microsoft's
-headers, and operates the real window and tray icon in demo mode. Pushing a tag like `v0.1.0`
-creates a release.
+CI builds and tests everything on Windows, tries the PawnIO client with the real driver, and
+operates the real window and tray icon in demo mode. Pushing a tag like `v0.1.0` creates a release.
 
-### How the driver limits access
+### Safety
 
-Drivers that offer unrestricted hardware access are a common way for malware to take over Windows.
-This one accepts one administrator process at a time and only allows reading EC registers and
-writing the two fan registers. It hands the fan back to the firmware when its handle is closed,
-which Windows also does for a crashed process.
+- Of all EC registers, the program only ever writes the two for the fan.
+- Before it first changes the fan, it starts a second `tpfanctrl.exe`, the watchdog. If the program
+  ends without having handed the fan back to the firmware, the watchdog does that. It cannot help
+  if both are killed, for example by ending the whole process tree.
 
 ## License
 
-[MIT](LICENSE). TPFanCtrl2, on whose behaviour this is based, is in the public domain.
+[MIT](LICENSE). The PawnIO modules in `pawnio` are [LGPL-2.1-or-later](pawnio/COPYING).
+TPFanCtrl2, on whose behaviour this is based, is in the public domain. The way PawnIO is used follows
+[mews-se/TPFanCtrl2](https://github.com/mews-se/TPFanCtrl2), also in the public domain.

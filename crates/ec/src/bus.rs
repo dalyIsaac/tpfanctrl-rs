@@ -12,8 +12,12 @@ const TWR_STATUS: u16 = 0x1604;
 
 /// Raw port access plus the two ways of waiting.
 pub trait PortIo {
-    fn inb(&mut self, port: u16) -> u8;
-    fn outb(&mut self, port: u16, value: u8);
+    /// Whether the ports of `interface` can be reached at all.
+    fn supports(&self, _interface: Interface) -> bool {
+        true
+    }
+    fn inb(&mut self, port: u16) -> Result<u8, EcError>;
+    fn outb(&mut self, port: u16, value: u8) -> Result<(), EcError>;
     /// Busy-wait. Only used for very short delays.
     fn stall_us(&mut self, us: u32);
     /// Yield the CPU.
@@ -26,6 +30,8 @@ pub enum EcError {
     Timeout,
     /// The register or value is not on the fan-control allowlist.
     Denied,
+    /// The driver refused a port access. Contains the operating system's error code.
+    Port(u32),
 }
 
 /// The two port pairs on which ThinkPads expose the EC.
@@ -72,10 +78,15 @@ pub struct EcBus<P> {
 }
 
 impl<P: PortIo> EcBus<P> {
-    pub const fn new(io: P) -> Self {
+    pub fn new(io: P) -> Self {
+        let interface = if io.supports(Interface::Lpc) {
+            Interface::Lpc
+        } else {
+            Interface::Acpi
+        };
         Self {
             io,
-            interface: Interface::Lpc,
+            interface,
             verified: false,
             selected_fan: 0,
             overridden: [false; 2],
@@ -101,7 +112,9 @@ impl<P: PortIo> EcBus<P> {
             Ok(_) => self.verified = true,
             Err(_) => {
                 // Try the other port pair next time.
-                self.interface = self.interface.other();
+                if self.io.supports(self.interface.other()) {
+                    self.interface = self.interface.other();
+                }
                 self.verified = false;
             }
         }
@@ -116,18 +129,21 @@ impl<P: PortIo> EcBus<P> {
             // Never write to ports that have not proved to be an EC.
             return Err(EcError::Timeout);
         }
-        let result = self.write_raw(register, value);
-        match register {
-            reg::FAN_SELECT if result.is_ok() => self.selected_fan = value,
-            reg::FAN => {
-                let fan = usize::from(self.selected_fan & 1);
-                let overrides = value & FAN_BIOS == 0;
-                // A failed write may still have landed, so only a success clears the flag.
-                if overrides || result.is_ok() {
-                    self.overridden[fan] = overrides;
-                }
+        if register == reg::FAN_SELECT {
+            // Only bit 0 selects the fan; the rest is the firmware's.
+            let current = self.read(register)?;
+            let wanted = current & !1 | value;
+            if wanted != current {
+                self.write_raw(register, wanted)?;
             }
-            _ => {}
+            self.selected_fan = value;
+            return Ok(());
+        }
+        let result = self.write_raw(register, value);
+        let overrides = value & FAN_BIOS == 0;
+        // A failed write may still have landed, so only a success clears the flag.
+        if overrides || result.is_ok() {
+            self.overridden[usize::from(self.selected_fan)] = overrides;
         }
         result
     }
@@ -162,27 +178,27 @@ impl<P: PortIo> EcBus<P> {
     pub fn read_twr(&mut self) -> Result<[u8; 16], EcError> {
         for _ in 0..2 {
             for _ in 0..100 {
-                let status = self.io.inb(TWR_STATUS);
+                let status = self.io.inb(TWR_STATUS)?;
                 if status == 0 {
                     break;
                 }
                 if status & 0x50 != 0 {
-                    self.io.inb(TWR_LAST); // discard output nobody collected
+                    self.io.inb(TWR_LAST)?; // discard output nobody collected
                 }
                 self.io.sleep_ms(10);
             }
 
-            self.io.outb(TWR_BASE, 0x20);
-            if self.io.inb(TWR_STATUS) & 0x20 == 0 {
+            self.io.outb(TWR_BASE, 0x20)?;
+            if self.io.inb(TWR_STATUS)? & 0x20 == 0 {
                 continue;
             }
             for port in TWR_BASE + 1..=TWR_LAST {
-                self.io.outb(port, 0);
+                self.io.outb(port, 0)?;
             }
 
             let mut ready = false;
             for _ in 0..1000 {
-                if self.io.inb(TWR_STATUS) == 0x50 {
+                if self.io.inb(TWR_STATUS)? == 0x50 {
                     ready = true;
                     break;
                 }
@@ -191,7 +207,7 @@ impl<P: PortIo> EcBus<P> {
             if ready {
                 let mut out = [0; 16];
                 for (port, byte) in (TWR_BASE..).zip(out.iter_mut()) {
-                    *byte = self.io.inb(port);
+                    *byte = self.io.inb(port)?;
                 }
                 return Ok(out);
             }
@@ -201,31 +217,33 @@ impl<P: PortIo> EcBus<P> {
 
     fn read_raw(&mut self, register: u8) -> Result<u8, EcError> {
         self.begin()?;
-        self.io.outb(self.interface.control(), CMD_READ);
+        self.io.outb(self.interface.control(), CMD_READ)?;
         self.wait(IBF, false)?;
-        self.io.outb(self.interface.data(), register);
+        self.io.outb(self.interface.data(), register)?;
         self.wait(IBF, false)?;
         // Without this wait a slow EC would hand us the previous byte: a wrong temperature.
         self.wait(OBF, true)?;
-        Ok(self.io.inb(self.interface.data()))
+        self.io.inb(self.interface.data())
     }
 
     fn write_raw(&mut self, register: u8, value: u8) -> Result<(), EcError> {
         self.begin()?;
-        self.io.outb(self.interface.control(), CMD_WRITE);
+        self.io.outb(self.interface.control(), CMD_WRITE)?;
         self.wait(IBF, false)?;
-        self.io.outb(self.interface.data(), register);
+        self.io.outb(self.interface.data(), register)?;
         self.wait(IBF, false)?;
-        self.io.outb(self.interface.data(), value);
+        self.io.outb(self.interface.data(), value)?;
         self.wait(IBF, false)
     }
 
     fn begin(&mut self) -> Result<(), EcError> {
         let result = self.wait(IBF | OBF, false);
-        if result.is_err() && self.io.inb(self.interface.control()) & (IBF | OBF) == OBF {
+        if result == Err(EcError::Timeout)
+            && self.io.inb(self.interface.control())? & (IBF | OBF) == OBF
+        {
             // A byte has been sitting there for the whole timeout, so its reader is gone.
             // Drop it, or the interface would stay blocked for good.
-            self.io.inb(self.interface.data());
+            self.io.inb(self.interface.data())?;
         }
         result
     }
@@ -234,7 +252,7 @@ impl<P: PortIo> EcBus<P> {
     fn wait(&mut self, flags: u8, set: bool) -> Result<(), EcError> {
         // The EC normally answers within microseconds, so spin briefly before sleeping.
         for attempt in 0..200 {
-            if (self.io.inb(self.interface.control()) & flags != 0) == set {
+            if (self.io.inb(self.interface.control())? & flags != 0) == set {
                 return Ok(());
             }
             if attempt < 100 {
@@ -250,8 +268,6 @@ impl<P: PortIo> EcBus<P> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::vec::Vec;
-
     /// An EC behind one or both port pairs, modelled at the level of its status flags.
     struct FakeEc {
         regs: [u8; 256],
@@ -265,6 +281,8 @@ mod tests {
         writes: Vec<(u8, u8)>,
         slept_ms: u32,
         twr_active: bool,
+        /// The driver gives no access to the LPC ports.
+        acpi_only: bool,
     }
 
     impl FakeEc {
@@ -284,6 +302,7 @@ mod tests {
                 writes: Vec::new(),
                 slept_ms: 0,
                 twr_active: false,
+                acpi_only: false,
             }
         }
 
@@ -315,15 +334,19 @@ mod tests {
     }
 
     impl PortIo for FakeEc {
-        fn inb(&mut self, port: u16) -> u8 {
+        fn supports(&self, interface: Interface) -> bool {
+            interface == Interface::Acpi || !self.acpi_only
+        }
+
+        fn inb(&mut self, port: u16) -> Result<u8, EcError> {
             if self.twr_active {
-                return match port {
+                return Ok(match port {
                     TWR_STATUS => 0x50,
                     TWR_BASE..=TWR_LAST => (port - TWR_BASE) as u8 + 40,
                     _ => 0xFF,
-                };
+                });
             }
-            match self.decode(port) {
+            Ok(match self.decode(port) {
                 Some(true) => {
                     let mut status = 0;
                     if self.ibf_polls > 0 {
@@ -340,10 +363,10 @@ mod tests {
                 }
                 Some(false) => self.output.take().unwrap_or(0xEE),
                 None => 0xFF,
-            }
+            })
         }
 
-        fn outb(&mut self, port: u16, value: u8) {
+        fn outb(&mut self, port: u16, value: u8) -> Result<(), EcError> {
             if let Some(is_control) = self.decode(port) {
                 assert_eq!(self.ibf_polls, 0, "wrote while the input buffer was full");
                 assert_eq!(is_control, self.input.is_empty(), "command/data mix-up");
@@ -351,6 +374,7 @@ mod tests {
                 self.ibf_polls = self.latency;
                 self.process();
             }
+            Ok(())
         }
 
         fn stall_us(&mut self, _: u32) {}
@@ -374,6 +398,33 @@ mod tests {
         assert_eq!(ec.read(reg::TEMP0), Err(EcError::Timeout));
         assert_eq!(ec.read(reg::TEMP0), Ok(47));
         assert_eq!(ec.interface(), Interface::Acpi);
+    }
+
+    #[test]
+    fn uses_only_ports_the_driver_offers() {
+        let mut fake = FakeEc::new(false, true);
+        fake.acpi_only = true;
+        let mut ec = EcBus::new(fake);
+        assert_eq!(ec.read(reg::TEMP0), Ok(47));
+        ec.io().acpi = false;
+        assert_eq!(ec.read(reg::TEMP0), Err(EcError::Timeout));
+        assert_eq!(ec.interface(), Interface::Acpi);
+    }
+
+    #[test]
+    fn selecting_a_fan_keeps_the_firmwares_bits() {
+        let mut fake = FakeEc::new(true, true);
+        fake.regs[usize::from(reg::FAN_SELECT)] = 0xA4;
+        let mut ec = EcBus::new(fake);
+        ec.read(reg::FAN).unwrap();
+        ec.write(reg::FAN_SELECT, 0).unwrap();
+        assert!(ec.io().writes.is_empty(), "already selected");
+        ec.write(reg::FAN_SELECT, 1).unwrap();
+        ec.write(reg::FAN_SELECT, 0).unwrap();
+        assert_eq!(
+            ec.io().writes,
+            [(reg::FAN_SELECT, 0xA5), (reg::FAN_SELECT, 0xA4)]
+        );
     }
 
     #[test]
@@ -459,18 +510,20 @@ mod tests {
         // 0x50 has bit 0x20 clear; model an EC that acknowledges and then has data.
         struct Twr(FakeEc, u32);
         impl PortIo for Twr {
-            fn inb(&mut self, port: u16) -> u8 {
+            fn inb(&mut self, port: u16) -> Result<u8, EcError> {
                 if port == TWR_STATUS {
                     self.1 += 1;
-                    return match self.1 {
+                    return Ok(match self.1 {
                         1 => 0,
                         2 => 0x20,
                         _ => 0x50,
-                    };
+                    });
                 }
                 self.0.inb(port)
             }
-            fn outb(&mut self, _: u16, _: u8) {}
+            fn outb(&mut self, _: u16, _: u8) -> Result<(), EcError> {
+                Ok(())
+            }
             fn stall_us(&mut self, _: u32) {}
             fn sleep_ms(&mut self, _: u32) {}
         }

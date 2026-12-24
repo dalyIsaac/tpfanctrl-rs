@@ -177,7 +177,7 @@ where
         };
 
         if let Some(mut engine) = engine {
-            // If this fails, the driver tries again when its handle is closed.
+            // If this fails, it is tried again when the EC is closed, and then by the watchdog.
             engine.shut_down();
             self.log.extend(engine.take_log());
             let snapshot = engine.snapshot().clone();

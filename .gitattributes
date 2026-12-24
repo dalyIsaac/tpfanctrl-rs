@@ -1,6 +1,6 @@
 * text=auto
 *.ps1 text eol=crlf
-*.cmd text eol=crlf
 TPFanControl.ini text eol=crlf
+*.bin binary
 *.ico binary
 *.png binary

@@ -20,8 +20,6 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: cargo fmt --all --check
-      - run: cargo fmt --check
-        working-directory: driver
       - run: cargo clippy -p tpfan-ec -p tpfan-core --all-targets --locked
       - run: cargo test -p tpfan-ec -p tpfan-core --locked
 
@@ -37,27 +35,47 @@ jobs:
       - name: Test
         run: cargo test --workspace --locked
 
-  driver-abi:
-    name: Driver structures match the WDK
-    runs-on: windows-latest
-    env:
-      WDK_VERSION: 10.0.26100.6584
-      WDK_SHA256: c393d03dfb640b5c92f546b32f6770ef68cd3aaf691956e7d66d8e2c28a1b55e
-    steps:
-      - uses: actions/checkout@v7
-      # Only for its headers, and only for this check: nothing we ship is built with it.
-      - name: Download the WDK headers
+      - name: Compare the PawnIO modules with the official release
         shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          $id = 'microsoft.windows.wdk.x64'
-          $url = "https://api.nuget.org/v3-flatcontainer/$id/$env:WDK_VERSION/$id.$env:WDK_VERSION.nupkg"
-          Invoke-WebRequest $url -OutFile "$env:RUNNER_TEMP/wdk.zip"
-          $hash = (Get-FileHash "$env:RUNNER_TEMP/wdk.zip").Hash
-          if ($hash -ne $env:WDK_SHA256) { throw "Unexpected hash $hash" }
-          Expand-Archive "$env:RUNNER_TEMP/wdk.zip" "$env:RUNNER_TEMP/wdk"
-      - name: Check
-        shell: cmd
-        run: scripts\check-layout.cmd "%RUNNER_TEMP%\wdk\c\Include\10.0.26100.0"
+          gh release download 0.2.12 --repo namazso/PawnIO.Modules --dir "$env:RUNNER_TEMP/modules"
+          if ($LASTEXITCODE) { exit 1 }
+          Get-ChildItem "$env:RUNNER_TEMP/modules/*.zip" |
+            ForEach-Object { Expand-Archive $_ "$env:RUNNER_TEMP/modules/$($_.BaseName)" }
+          foreach ($name in 'LpcThinkpadEC.bin', 'LpcACPIEC.bin') {
+            $official = Get-ChildItem "$env:RUNNER_TEMP/modules" -Recurse -Filter $name
+            if (-not $official) { throw "$name is not in the release" }
+            if ((Get-FileHash $official[0]).Hash -ne (Get-FileHash "pawnio/$name").Hash) {
+              throw "$name differs"
+            }
+            Write-Host "ok: $name"
+          }
+      - name: Install PawnIO
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download 2.2.0 --repo namazso/PawnIO.Setup --pattern PawnIO_setup.exe --dir $env:RUNNER_TEMP
+          if ($LASTEXITCODE) { exit 1 }
+          $setup = "$env:RUNNER_TEMP/PawnIO_setup.exe"
+          $signature = Get-AuthenticodeSignature $setup
+          Write-Host "Installer: $($signature.Status), $($signature.SignerCertificate.Subject)"
+          if ($signature.Status -ne 'Valid') { throw 'The installer is not signed' }
+          $process = Start-Process $setup -ArgumentList '-install', '-silent' -PassThru
+          if (-not $process.WaitForExit(120000)) { throw 'The installer does not end' }
+          Write-Host "Installer exit code: $($process.ExitCode)"
+          $driver = Get-CimInstance Win32_SystemDriver -Filter "Name='PawnIO'"
+          $driver | Format-List Name, State, PathName
+          $signature = Get-AuthenticodeSignature $driver.PathName
+          Write-Host "Driver: $($signature.Status), $($signature.SignerCertificate.Subject)"
+          if ($signature.SignerCertificate.Subject -notmatch 'Microsoft Windows Hardware Compatibility') {
+            throw 'The driver is not signed by Microsoft'
+          }
+          try { Write-Host "Secure Boot: $(Confirm-SecureBootUEFI)" } catch { Write-Host "Secure Boot: $_" }
+      - name: Test with the real driver
+        run: cargo test -p tpfanctrl --locked -- --ignored --nocapture
 
   package:
     name: Windows package
@@ -66,15 +84,9 @@ jobs:
       - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: |
-            .
-            driver
+          # The debug build of the other job has nothing in common with this one.
+          shared-key: release
 
-      - name: Build driver
-        working-directory: driver
-        run: |
-          cargo clippy --release --locked
-          cargo build --release --locked
       - name: Build app
         run: cargo build --release --locked
 
@@ -82,18 +94,8 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory dist | Out-Null
-          Copy-Item target/release/tpfanctrl.exe, TPFanControl.ini, scripts/sign-driver.ps1, README.md, LICENSE dist
-          Copy-Item driver/target/x86_64-pc-windows-msvc/release/tpfan_ec.exe dist/tpfan_ec.sys
-
-      - name: Check driver image, before and after signing
-        shell: pwsh
-        run: |
-          python scripts/check-driver.py dist/tpfan_ec.sys
-          if ($LASTEXITCODE) { exit 1 }
-          Copy-Item dist/tpfan_ec.sys signed.sys
-          scripts/sign-driver.ps1 -Driver signed.sys
-          python scripts/check-driver.py signed.sys
-          if ($LASTEXITCODE) { exit 1 }
+          Copy-Item target/release/tpfanctrl.exe, TPFanControl.ini, README.md, LICENSE, pawnio/*.bin dist
+          Copy-Item pawnio/COPYING dist/LICENSE-PawnIO-modules.txt
 
       - name: Run the app
         shell: pwsh
@@ -116,7 +118,7 @@ jobs:
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [core, test, driver-abi, package]
+    needs: [core, test, package]
     runs-on: ubuntu-latest
     permissions:
       contents: write
