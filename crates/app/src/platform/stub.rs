@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
 use std::time::{Duration, SystemTime};
+use std::{fs, io};
 
 use futures_channel::mpsc::UnboundedSender;
 use gpui::Window;
@@ -76,6 +77,14 @@ pub fn local_time() -> String {
 
 pub fn open_file(path: &Path) {
     let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+}
+
+pub fn replace_file(new: &Path, path: &Path, _backup: &Path) -> io::Result<()> {
+    fs::rename(new, path)
+}
+
+pub fn is_file_busy(_: &io::Error) -> bool {
+    false
 }
 
 pub fn prepare_window(_: &Window, _: bool) {}

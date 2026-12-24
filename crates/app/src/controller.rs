@@ -1,8 +1,7 @@
 //! The thread that owns the EC. EC access takes tens to hundreds of milliseconds, so neither the
 //! UI nor the tray may do it themselves; both only send messages here.
 
-use std::ffi::OsString;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -16,6 +15,7 @@ use tpfan_core::smart::Level;
 use tpfan_core::{Command, Ec, Engine, Snapshot, csv, curve};
 
 use crate::platform;
+use crate::replace::{replace_file, restore};
 
 pub type BoxedEc = Box<dyn Ec + Send>;
 
@@ -63,6 +63,8 @@ pub fn default_config() -> Config {
 
 /// Returns the configuration and notes for the log.
 pub fn load_config(path: &Path) -> Result<(Config, Vec<String>), String> {
+    // A new file must not take the place of one that is only out of the way.
+    restore(path).map_err(|e| format!("Cannot restore {}: {e}", path.display()))?;
     let text = match fs::read(path) {
         Ok(bytes) => decode(&bytes),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -92,28 +94,6 @@ fn save_curve(path: &Path, request: &SaveCurve) -> Result<Vec<u8>, String> {
     replace_file(&target, &new)
         .map_err(|error| format!("Cannot write {}: {error}", path.display()))?;
     Ok(new)
-}
-
-/// Either succeeds or leaves the old file as it is, even if the system crashes meanwhile.
-fn replace_file(path: &Path, contents: &[u8]) -> std::io::Result<()> {
-    let permissions = fs::metadata(path)?.permissions();
-    if permissions.readonly() {
-        // Renaming could get around this, but somebody wants the file to stay as it is.
-        return Err(std::io::Error::other("the file is read-only"));
-    }
-    let mut temporary = OsString::from(path);
-    temporary.push(".tmp");
-    let write = || {
-        let mut file = File::create(&temporary)?;
-        file.write_all(contents)?;
-        file.set_permissions(permissions)?;
-        file.sync_all()?;
-        drop(file); // Windows does not rename open files
-        fs::rename(&temporary, path)
-    };
-    write().inspect_err(|_| {
-        let _ = fs::remove_file(&temporary);
-    })
 }
 
 pub struct Controller<O, P> {
@@ -718,14 +698,14 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_replacement_leaves_no_temporary_file() {
+    fn a_crash_while_saving_does_not_lose_the_file() {
         let dir = temp_dir();
-        // A folder cannot be replaced with a file.
-        let path = dir.join("folder");
-        fs::create_dir(&path).unwrap();
-        fs::write(path.join("file"), "").unwrap();
-        replace_file(&path, b"new").unwrap_err();
-        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        let path = dir.join("test.ini");
+        // What is left between the two steps of replacing the file on Windows.
+        fs::write(dir.join("test.ini.tmp-old"), "Level=30 1\n").unwrap();
+        fs::write(dir.join("test.ini.tmp"), "Level=31 5\n").unwrap();
+        assert_eq!(load_config(&path).unwrap().0.profiles[0].levels, OLD);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "Level=30 1\n");
         fs::remove_dir_all(dir).unwrap();
     }
 

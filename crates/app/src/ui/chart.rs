@@ -10,6 +10,7 @@ use gpui::{
     size,
 };
 use tpfan_core::smart::{BIOS, FULL_SPEED, Level};
+use tpfan_core::units::Unit;
 
 use super::theme::Theme;
 
@@ -119,6 +120,28 @@ pub fn edit_range(levels: &[Level], (low, high): Range) -> Range {
 
 pub fn curve_x((low, high): Range, temp: i32) -> f32 {
     ((temp - low) as f32 / (high - low) as f32).clamp(0.0, 1.0)
+}
+
+/// Round temperatures in the unit of the user, and where they are.
+pub fn temp_labels((low, high): Range, unit: Unit) -> Vec<(f32, i32)> {
+    let step = match unit {
+        Unit::Celsius => 10,
+        Unit::Fahrenheit => 20,
+    };
+    let (first, last) = (unit.from_celsius(low), unit.from_celsius(high));
+    let position = |label: i32| match unit {
+        Unit::Celsius => label as f32,
+        // Not in whole degrees, as the labels would not be evenly spaced.
+        Unit::Fahrenheit => (label - 32) as f32 / 1.8,
+    };
+    (first.div_euclid(step)..=last.div_euclid(step))
+        .map(|i| i * step)
+        .filter(|label| (first..=last).contains(label))
+        .map(|label| {
+            let x = (position(label) - low as f32) / (high - low) as f32;
+            (x.clamp(0.0, 1.0), label)
+        })
+        .collect()
 }
 
 /// The temperature nearest to a horizontal position.
@@ -334,6 +357,24 @@ mod tests {
         assert_eq!(curve_x(range, 0), 0.0);
         assert_eq!(curve_x(range, 70), 0.5);
         assert_eq!(curve_points(&[], (30, 60)), []);
+    }
+
+    #[test]
+    fn temperature_labels_are_round() {
+        let labels = |range, unit| -> Vec<i32> {
+            let labels = temp_labels(range, unit).into_iter();
+            labels.map(|(_, label)| label).collect()
+        };
+        let range = (30, 70);
+        assert_eq!(labels(range, Unit::Celsius), [30, 40, 50, 60, 70]);
+        assert_eq!(labels(range, Unit::Fahrenheit), [100, 120, 140]);
+        for (x, label) in temp_labels(range, Unit::Celsius) {
+            assert_eq!(x, curve_x(range, label));
+        }
+        let [(_, _), (x, 120), ..] = temp_labels(range, Unit::Fahrenheit)[..] else {
+            panic!("no label for 120 °F");
+        };
+        assert!((x - 0.472).abs() < 0.001, "{x}: 120 °F are 48.9 °C");
     }
 
     fn any_range() -> impl Strategy<Value = Range> {

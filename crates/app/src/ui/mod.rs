@@ -8,14 +8,15 @@ use std::cell::Cell;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::mpsc::{Sender, sync_channel};
+use std::sync::mpsc::{Sender, SyncSender, sync_channel};
+use std::thread;
 use std::time::Duration;
 
-use futures_channel::mpsc::UnboundedReceiver;
+use futures_channel::mpsc::{UnboundedReceiver, UnboundedSender};
 use futures_util::StreamExt;
 use gpui::{
     AnyElement, App, Bounds, Context, Div, ElementId, FocusHandle, FontWeight, KeyDownEvent,
-    MouseMoveEvent, Pixels, QuitMode, ScrollHandle, SharedString, Stateful, TitlebarOptions,
+    MouseMoveEvent, Pixels, QuitMode, ScrollHandle, SharedString, Stateful, Task, TitlebarOptions,
     Window, WindowBounds, WindowOptions, div, prelude::*, px, relative, size,
 };
 use tpfan_core::smart::{self, FULL_SPEED};
@@ -37,8 +38,27 @@ pub enum UiEvent {
     Update(Update),
     ToggleWindow,
     ShowWindow,
+    /// Asked for in the menu of the tray icon. The answer means that the window has got this and
+    /// decides what to do.
+    Exit(SyncSender<()>),
     /// The controller has handed the fan back and ended.
     Exited,
+}
+
+/// How long to wait for a window that might hang.
+const EXIT_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Exits through the window, which warns if there are unsaved changes. If it does not react, the
+/// program ends regardless.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn request_exit(to_ui: &UnboundedSender<UiEvent>, to_controller: Sender<Msg>) {
+    let (received, wait) = sync_channel(1);
+    let _ = to_ui.unbounded_send(UiEvent::Exit(received));
+    thread::spawn(move || {
+        if wait.recv_timeout(EXIT_TIMEOUT).is_err() {
+            let _ = to_controller.send(Msg::Shutdown(None));
+        }
+    });
 }
 
 pub struct Options {
@@ -82,15 +102,6 @@ pub fn run(options: Options, controller: Sender<Msg>, mut events: UnboundedRecei
         let stay_on_top = options.stay_on_top;
         let window = cx.open_window(window_options, move |window, cx| {
             platform::prepare_window(window, stay_on_top);
-            let to_controller = controller.clone();
-            window.on_window_should_close(cx, move |window, _| {
-                if platform::HAS_TRAY {
-                    platform::hide_window(window);
-                } else {
-                    let _ = to_controller.send(Msg::Shutdown(None));
-                }
-                false
-            });
             cx.new(|cx| MainView::new(controller, options.config_path, window, cx))
         });
 
@@ -107,6 +118,14 @@ pub fn run(options: Options, controller: Sender<Msg>, mut events: UnboundedRecei
                     UiEvent::Exited => break,
                     UiEvent::Update(update) => {
                         window.update(cx, |view, _, cx| view.update(update, cx))
+                    }
+                    UiEvent::Exit(received) => {
+                        let _ = received.try_send(());
+                        window.update(cx, |view, window, cx| {
+                            if !view.exit(cx) {
+                                platform::show_window(window);
+                            }
+                        })
                     }
                     UiEvent::ShowWindow => {
                         window.update(cx, |_, window, _| platform::show_window(window))
@@ -142,6 +161,8 @@ struct MainView {
     hover: Option<f32>,
     plot: Rc<Cell<Bounds<Pixels>>>,
     editor: Option<Editor>,
+    /// Shown for a moment instead of the caption of the curve.
+    note: Option<(SharedString, Task<()>)>,
     /// The focus returns there after editing.
     edit_button: FocusHandle,
 }
@@ -155,6 +176,15 @@ impl MainView {
     ) -> Self {
         cx.observe_window_appearance(window, |_, _, cx| cx.notify())
             .detach();
+        let view = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, cx| {
+            if platform::HAS_TRAY {
+                platform::hide_window(window);
+            } else {
+                let _ = view.update(cx, |view, cx| view.exit(cx));
+            }
+            false
+        });
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         // For example when "Try again" succeeds, which removes the button.
@@ -171,6 +201,7 @@ impl MainView {
             hover: None,
             plot: Rc::default(),
             editor: None,
+            note: None,
             edit_button: cx.focus_handle().tab_index(0).tab_stop(true),
         }
     }
@@ -202,6 +233,7 @@ impl MainView {
             None => "Starting".to_string(),
         };
         div()
+            .flex_none()
             .flex()
             .items_center()
             .gap_2()
@@ -222,14 +254,17 @@ impl MainView {
             )
             .child(
                 button("exit", "Exit", theme).on_click(cx.listener(|this, _, _, cx| {
-                    if this.confirm_exit(cx) {
-                        this.send(Msg::Shutdown(None));
-                    }
+                    this.exit(cx);
                 })),
             )
     }
 
-    fn fault_banner(&self, theme: Theme, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+    fn fault_banner(
+        &self,
+        short: bool,
+        theme: Theme,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement> {
         let update = self.current.as_ref()?;
         let fault = update.snapshot.fault.clone()?;
         let retry = update.disconnected.then(|| {
@@ -238,6 +273,8 @@ impl MainView {
         });
         Some(
             div()
+                .debug_selector(|| "fault".into())
+                .flex_none()
                 .flex()
                 .items_center()
                 .gap_3()
@@ -252,7 +289,13 @@ impl MainView {
                         .text_color(theme.critical)
                         .child("!"),
                 )
-                .child(div().flex_1().min_w_0().child(fault))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .when(short, |text| text.line_clamp(2))
+                        .child(fault),
+                )
                 .children(retry),
         )
     }
@@ -400,7 +443,7 @@ impl MainView {
             .child(div().text_color(theme.muted).child(level))
     }
 
-    fn mode_controls(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
+    fn mode_controls(&self, short: bool, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
         let snapshot = self.current.as_ref().map(|u| &u.snapshot);
         let enabled = snapshot.is_some_and(|s| !s.read_only);
         let mode = snapshot.map(|s| s.mode);
@@ -428,15 +471,25 @@ impl MainView {
             };
             (label, Command::SetManual(level), manual_level == level)
         });
-        let hint = match snapshot {
-            // The curve below is a draft.
-            Some(s) if self.editor.is_some() && mode == Some(Mode::Smart) && enabled && !s.held => {
-                "The fan follows the saved curve."
+        let hint: SharedString = match &self.current {
+            // The curve below is a draft, and can be the one of another profile.
+            Some(u)
+                if self.editor.is_some()
+                    && enabled
+                    && mode == Some(Mode::Smart)
+                    && !u.snapshot.held =>
+            {
+                let other = self.edited_profile() != Some(profile);
+                let name = u.config.profiles.get(profile).filter(|_| other);
+                let of = name.map_or(String::new(), |p| format!(" of {}", p.name));
+                format!("The fan follows the saved curve{of}.").into()
             }
-            snapshot => snapshot.map_or("", tray::explanation),
+            Some(u) => tray::explanation(&u.snapshot).into(),
+            None => "".into(),
         };
 
         div()
+            .flex_none()
             .flex()
             .flex_wrap()
             .items_center()
@@ -445,7 +498,15 @@ impl MainView {
             .when(manual, |row| {
                 row.child(self.segments("level", levels, enabled, theme, cx))
             })
-            .child(div().text_color(theme.muted).child(hint))
+            .when(!short, |row| {
+                let text = hint.clone();
+                row.child(
+                    div()
+                        .debug_selector(move || text.into())
+                        .text_color(theme.muted)
+                        .child(hint),
+                )
+            })
     }
 
     fn segments(
@@ -608,7 +669,17 @@ impl MainView {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(caption_text(theme, caption).flex_1().min_w_0())
+                    .child(match &self.note {
+                        Some((note, _)) => {
+                            let text = note.clone();
+                            caption_text(theme, note.clone())
+                                .debug_selector(move || text.into())
+                                .text_color(theme.text)
+                                .flex_1()
+                                .min_w_0()
+                        }
+                        None => caption_text(theme, caption).flex_1().min_w_0(),
+                    })
                     .children(profile.map(|_| {
                         button("edit-curve", "Edit", theme)
                             .debug_selector(|| "Edit curve".into())
@@ -651,9 +722,16 @@ impl Render for MainView {
         // On a small screen there is no space for everything.
         let short = height < px(480.0);
         let small = height < px(640.0);
-        let compact = short || small && self.editor.is_some();
+        let editing = self.editor.is_some();
+        let compact = short || small && editing;
+        // It has a second row of buttons.
+        let manual = self
+            .current
+            .as_ref()
+            .is_some_and(|u| u.snapshot.mode == Mode::Manual);
         self.select_focused_step(window);
         div()
+            .id("window")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 if this.editor_key(event, window, cx) {
@@ -667,6 +745,8 @@ impl Render for MainView {
                 }
             }))
             .size_full()
+            // In case that it is still not enough, for example with a long fault.
+            .overflow_y_scroll()
             .flex()
             .flex_col()
             .gap_3()
@@ -676,7 +756,7 @@ impl Render for MainView {
             .text_sm()
             .when(cfg!(windows), |view| view.font_family("Segoe UI"))
             .child(self.header(theme, cx))
-            .children(self.fault_banner(theme, cx))
+            .children(self.fault_banner(short, theme, cx))
             .map(|view| {
                 if compact {
                     return view.child(self.live_values(theme));
@@ -691,19 +771,21 @@ impl Render for MainView {
                         .child(self.fan_card(theme)),
                 )
             })
-            .child(self.mode_controls(theme, cx))
+            .when(!(short && editing), |view| {
+                view.child(self.mode_controls(short, theme, cx))
+            })
             .children(self.editor_card(compact, theme, cx))
-            .when(self.editor.is_none(), |view| {
+            .when(!editing, |view| {
                 view.child(
                     div()
                         .flex_1()
-                        .min_h_0()
+                        .min_h(px(120.0))
                         .flex()
                         .gap_3()
                         .child(self.sensors_card(theme))
                         .child(self.curve_card(theme, cx)),
                 )
-                .when(!short, |view| {
+                .when(!short && !(small && manual), |view| {
                     view.child(self.log_card(theme).h(px(if small { 90.0 } else { 130.0 })))
                 })
             })
@@ -979,6 +1061,69 @@ mod tests {
         assert!(cx.debug_bounds("log").is_none(), "nothing covers the curve");
         click(&mut cx, "Edit curve");
         assert!(cx.debug_bounds("editor").is_some());
+    }
+
+    #[gpui::test]
+    fn a_fault_in_manual_mode_leaves_space_for_the_curve(cx: &mut TestAppContext) {
+        let mut update = update_with("Active=3");
+        let (window, _messages, mut visual) = open(cx, update.clone());
+        update.snapshot.fault = Some("The EC did not accept the fan level. ".repeat(6));
+        for fault in [false, true] {
+            if fault {
+                let update = update.clone();
+                window
+                    .update(cx, |view, _, cx| view.update(update, cx))
+                    .unwrap();
+            }
+            for (height, editing) in [(560.0, false), (400.0, false), (560.0, true), (400.0, true)]
+            {
+                visual.simulate_resize(size(px(720.0), px(height)));
+                visual.run_until_parked();
+                let part = if editing { "editor" } else { "curve" };
+                if visual.debug_bounds(part).is_none() {
+                    let button = if editing { "Edit curve" } else { "Cancel" };
+                    click(&mut visual, button);
+                }
+                let bounds = visual.debug_bounds(part).unwrap();
+                let which = format!("{part} at {height}, fault: {fault}: {bounds:?}");
+                assert!(bounds.size.height >= px(120.0), "{which}");
+                assert!(visual.debug_bounds("log").is_none(), "{which}");
+                // Only the smallest window with a fault has to scroll, and not for the editor.
+                if editing || !fault || height > 400.0 {
+                    assert!(bounds.bottom() <= px(height), "{which}");
+                }
+                if editing {
+                    let chart = visual.debug_bounds("edit-chart").unwrap();
+                    assert!(chart.size.height >= px(80.0), "{which}, {chart:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn exit_does_not_depend_on_the_window() {
+        let shutdown = |result| matches!(result, Ok(Msg::Shutdown(None)));
+        let (to_ui, mut events) = futures_channel::mpsc::unbounded();
+        let (to_controller, messages) = channel();
+        request_exit(&to_ui, to_controller.clone());
+        let Ok(UiEvent::Exit(received)) = events.try_recv() else {
+            panic!("the window is not asked");
+        };
+        received.send(()).unwrap();
+        assert!(
+            messages
+                .recv_timeout(EXIT_TIMEOUT + Duration::from_millis(500))
+                .is_err(),
+            "it decides"
+        );
+
+        // It hangs.
+        request_exit(&to_ui, to_controller.clone());
+        assert!(shutdown(messages.recv_timeout(EXIT_TIMEOUT * 5)));
+        // It has gone.
+        drop(events);
+        request_exit(&to_ui, to_controller);
+        assert!(shutdown(messages.recv_timeout(EXIT_TIMEOUT * 5)));
     }
 
     #[gpui::test]

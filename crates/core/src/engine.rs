@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use tpfan_ec::reg;
 
 use crate::config::{Config, HotkeyAction, SENSOR_COUNT};
-use crate::smart::{self, BIOS};
+use crate::smart::{self, BIOS, Level};
 use crate::units::Unit;
 
 /// An EC access failed. The message is for the log.
@@ -143,6 +143,8 @@ pub struct Engine<E> {
     snapshot: Snapshot,
     /// Smart level chosen last; `None` right after entering smart mode.
     last_level: Option<usize>,
+    /// `last_level` was chosen on another curve.
+    curve_changed: bool,
     lid_closed: bool,
     suspended: bool,
     /// We may have taken a fan from the firmware and not handed it back yet.
@@ -178,6 +180,7 @@ impl<E: Ec> Engine<E> {
             },
             config,
             last_level: None,
+            curve_changed: false,
             lid_closed: false,
             suspended: false,
             ours: false,
@@ -252,13 +255,18 @@ impl<E: Ec> Engine<E> {
                 if self.snapshot.read_only || config.manual_level != self.config.manual_level {
                     self.snapshot.manual_level = config.manual_level;
                 }
-                self.config = config;
-                self.kept_fault = None;
+                let old_curve = std::mem::replace(&mut self.config, config)
+                    .profiles
+                    .swap_remove(self.snapshot.profile);
                 if self.snapshot.read_only {
                     self.snapshot.mode = start_mode(&self.config);
                 }
                 self.apply_config();
-                self.last_level = None;
+                if self.snapshot.read_only {
+                    // This is now the reason for the mode, not the read errors.
+                    self.kept_fault = None;
+                }
+                self.move_to_new_curve(&old_curve.levels);
                 self.log("Configuration reloaded");
             }
             _ if self.snapshot.read_only => {
@@ -269,6 +277,21 @@ impl<E: Ec> Engine<E> {
                 self.change_mode(command);
             }
         }
+    }
+
+    /// Keeps the position on the curve. If a fan that is cooling down started from the bottom of the
+    /// curve, it would stop too early, as the hysteresis would be lost.
+    fn move_to_new_curve(&mut self, old: &[Level]) {
+        let new = &self.config.profiles[self.snapshot.profile].levels;
+        if new == old {
+            return;
+        }
+        self.curve_changed = true;
+        self.last_level = self.last_level.and_then(|last| {
+            let last = old.get(last)?;
+            let same_fan = (0..new.len()).filter(|&i| new[i].fan == last.fan);
+            same_fan.min_by_key(|&i| new[i].temp.abs_diff(last.temp))
+        });
     }
 
     fn change_mode(&mut self, command: Command) {
@@ -493,20 +516,31 @@ impl<E: Ec> Engine<E> {
         self.last_level = self
             .last_level
             .filter(|&i| levels.get(i).is_some_and(|l| matches(l.fan, current)));
-        let decision = smart::decide(&smart::Input {
-            levels,
-            temp,
-            current,
-            last: self.last_level,
-            full_speed_is_normal: self.config.full_speed_is_normal,
-        });
-        let Some(index) = decision.or(self.last_level) else {
+        let decide = |last| {
+            let decision = smart::decide(&smart::Input {
+                levels,
+                temp,
+                current,
+                last,
+                full_speed_is_normal: self.config.full_speed_is_normal,
+            });
+            decision.or(last)
+        };
+        let Some(mut index) = decide(self.last_level) else {
             return true;
         };
+        // `hyst_up` must not hold back a fan that has not come here on this curve.
+        if self.curve_changed
+            && let Some(due) = decide(None)
+            && levels[due].fan > levels[index].fan
+        {
+            index = due;
+        }
         let fan = levels[index].fan;
         let ok = self.ensure_fan("Smart", fan);
         if ok {
             self.last_level = Some(index);
+            self.curve_changed = false;
         }
         ok
     }
@@ -1179,5 +1213,180 @@ mod tests {
         e.tick();
         assert_eq!(e.snapshot().profile, 0);
         assert_eq!(e.ec().fans, [5, 5]);
+    }
+
+    fn reload(e: &mut Engine<Fake>, text: &str) {
+        e.handle(Command::Reload(Box::new(Config::parse(text).0)));
+    }
+
+    const COOLING: &str = "Level=50 0\nLevel=70 3 0 10\nLevel=80 7";
+
+    /// At 68 °C and level 7: from the bottom of the curve, the fan would be off.
+    fn cooling(second: &str) -> Engine<Fake> {
+        let mut e = Engine::new(
+            Fake::new(85),
+            Config::parse(&format!("{COOLING}\n{second}")).0,
+        );
+        assert_eq!(tick_at(&mut e, 85), [7, 7]);
+        assert_eq!(tick_at(&mut e, 68), [7, 7]);
+        e
+    }
+
+    #[test]
+    fn reload_keeps_the_position_on_an_unchanged_curve() {
+        let mut e = cooling("Level2=40 1");
+        reload(&mut e, &format!("{COOLING}\nLevel2=45 2\nCycle=9"));
+        assert_eq!(tick_at(&mut e, 68), [7, 7]);
+        assert_eq!(tick_at(&mut e, 60), [3, 3]);
+
+        // `hyst_up` still counts, too.
+        let text = "Level=50 0\nLevel=60 3\nLevel=70 5 8\nLevel=80 7\n";
+        let mut e = Engine::new(Fake::new(75), Config::parse(text).0);
+        assert_eq!(tick_at(&mut e, 75), [5, 5], "entering smart mode");
+        assert_eq!(tick_at(&mut e, 60), [3, 3]);
+        assert_eq!(tick_at(&mut e, 75), [3, 3]);
+        reload(&mut e, &format!("{text}Cycle=9"));
+        assert_eq!(tick_at(&mut e, 75), [3, 3]);
+    }
+
+    #[test]
+    fn reload_continues_at_a_similar_place_of_a_changed_curve() {
+        let mut e = cooling("");
+        reload(&mut e, "Level=50 0\nLevel=71 3 0 10\nLevel=82 7");
+        assert_eq!(tick_at(&mut e, 68), [7, 7]);
+        assert_eq!(tick_at(&mut e, 61), [3, 3]);
+
+        // Of several with this fan level, it is the nearest.
+        let mut e = cooling("");
+        reload(&mut e, "Level=40 7\nLevel=50 0\nLevel=60 3 0 5\nLevel=78 7");
+        assert_eq!(e.last_level, Some(3));
+        reload(&mut e, "Level=50 0\nLevel=60 3");
+        assert_eq!(e.last_level, None, "there is no such fan level");
+        assert_eq!(tick_at(&mut e, 68), [3, 3]);
+    }
+
+    #[test]
+    fn reload_continues_on_the_first_curve_if_the_second_is_gone() {
+        let mut e = cooling("Level2=40 1\nLevel2=65 7");
+        e.handle(Command::SetProfile(1));
+        assert_eq!(tick_at(&mut e, 68), [7, 7]);
+        reload(&mut e, COOLING);
+        assert_eq!(e.snapshot().profile, 0);
+        assert_eq!(tick_at(&mut e, 68), [7, 7]);
+    }
+
+    #[test]
+    fn a_changed_curve_is_not_held_back_by_its_hysteresis() {
+        let mut e = engine(75, "");
+        assert_eq!(tick_at(&mut e, 75), [3, 3]);
+        reload(&mut e, "Level=50 0\nLevel=60 3\nLevel=70 7 20");
+        e.ec().reject_writes = true;
+        assert_eq!(tick_at(&mut e, 75), [3, 3]);
+        e.ec().reject_writes = false;
+        assert_eq!(tick_at(&mut e, 75), [7, 7]);
+    }
+
+    #[test]
+    fn reload_keeps_the_reason_for_the_mode() {
+        let fault = |e: &Engine<Fake>| e.snapshot().fault.clone().unwrap_or_default();
+        let mut e = engine(65, "MaxReadErrors=0");
+        e.ec().broken = true;
+        e.tick();
+        e.ec().broken = false;
+        reload(&mut e, "Cycle=9");
+        e.tick();
+        assert_eq!(e.snapshot().mode, Mode::Bios);
+        assert!(fault(&e).contains("Switched to BIOS"), "{}", fault(&e));
+        // Now there is another reason.
+        reload(&mut e, "Active=0");
+        e.tick();
+        assert_eq!(fault(&e), "");
+        reload(&mut e, "Active=2");
+        e.tick();
+        assert_eq!((e.snapshot().mode, fault(&e)), (Mode::Smart, String::new()));
+    }
+
+    mod properties {
+        use super::*;
+        use crate::config::Profile;
+        use proptest::prelude::*;
+
+        /// In ascending order, but the fan can do anything.
+        fn curve() -> impl Strategy<Value = Vec<Level>> {
+            let fan = prop::sample::select(vec![0, 1, 3, 5, 7, 64, BIOS]);
+            let level = (40..90, fan, 0..15, 0..15);
+            prop::collection::vec(level, 1..6).prop_map(|levels| {
+                let mut levels: Vec<_> = levels
+                    .into_iter()
+                    .map(|(temp, fan, hyst_up, hyst_down)| Level {
+                        temp,
+                        fan,
+                        hyst_up,
+                        hyst_down,
+                    })
+                    .collect();
+                levels.sort_by_key(|l| l.temp);
+                levels
+            })
+        }
+
+        fn config(curves: &[&Vec<Level>], full_speed_is_normal: bool) -> Config {
+            let profile = |levels: &&Vec<Level>| Profile {
+                name: String::new(),
+                levels: levels.to_vec(),
+            };
+            Config {
+                profiles: curves.iter().map(profile).collect(),
+                full_speed_is_normal,
+                manual_exit_temp: 200,
+                ..Config::default()
+            }
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig {
+                cases: 2000,
+                failure_persistence: None,
+                ..ProptestConfig::default()
+            })]
+
+            #[test]
+            fn reload_is_never_too_slow(
+                (old, new, other) in (curve(), curve(), curve()),
+                temps in prop::collection::vec(30..100u8, 1..6),
+                temp in 30..100u8,
+                (normal, second, second_goes) in any::<(bool, bool, bool)>(),
+            ) {
+                let start = |config| {
+                    let mut e = Engine::new(Fake::new(30), config);
+                    e.handle(Command::SetProfile(second.into()));
+                    e
+                };
+                let before = |curve| if second { config(&[&other, curve], normal) } else { config(&[curve, &other], normal) };
+
+                // The curve in use stays: the same as without reload.
+                let mut e = start(before(&old));
+                let mut same = start(before(&old));
+                for &temp in &temps {
+                    tick_at(&mut e, temp);
+                    tick_at(&mut same, temp);
+                }
+                let changed = if second { config(&[&new, &old], normal) } else { config(&[&old], normal) };
+                e.handle(Command::Reload(Box::new(changed)));
+                prop_assert_eq!(tick_at(&mut e, temp), tick_at(&mut same, temp));
+
+                // It changes: at least as fast as from the start.
+                let mut e = start(before(&old));
+                for &temp in &temps {
+                    tick_at(&mut e, temp);
+                }
+                prop_assume!(old != new);
+                let changed = if second_goes { config(&[&new], normal) } else { before(&new) };
+                e.handle(Command::Reload(Box::new(changed)));
+                let fan = tick_at(&mut e, temp)[0];
+                let fresh = tick_at(&mut Engine::new(Fake::new(30), config(&[&new], normal)), temp)[0];
+                prop_assert!(fan >= fresh, "{} instead of {}", fan, fresh);
+            }
+        }
     }
 }

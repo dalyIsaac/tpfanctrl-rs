@@ -27,7 +27,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use super::wide;
 use crate::controller::{Msg, Update};
-use crate::ui::{SHUTDOWN_TIMEOUT, UiEvent};
+use crate::ui::{self, SHUTDOWN_TIMEOUT, UiEvent};
 
 const CLASS_NAME: &str = "tpfanctrl-tray";
 const ICON_ID: u32 = 1;
@@ -433,9 +433,7 @@ impl State {
             Action::ReloadConfig => {
                 let _ = self.to_controller.send(Msg::ReloadConfig);
             }
-            Action::Exit => {
-                let _ = self.to_controller.send(Msg::Shutdown(None));
-            }
+            Action::Exit => ui::request_exit(&self.to_ui, self.to_controller.clone()),
         }
     }
 }

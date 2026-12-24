@@ -3,6 +3,7 @@
 mod args;
 mod controller;
 mod platform;
+mod replace;
 mod ui;
 
 use std::path::PathBuf;

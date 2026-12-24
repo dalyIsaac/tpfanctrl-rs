@@ -74,10 +74,12 @@ and process priority need a restart.
 *Edit*, next to the curve in the window, changes the fan curve of the profile shown. Drag the steps,
 or select one with Tab or Page Up and Page Down and move it with the arrow keys. Double-click the
 chart, or use *Add step*, to add one; Delete removes the selected one. *Later when heating* and
-*Later when cooling* are `hystUp` and `hystDown`. The window warns of curves that may let the laptop
-get too hot, but only you can decide. *Save* takes effect at once and only changes the `Level` lines
-of that profile in `TPFanControl.ini`; until then, the fan follows the old curve. *Cancel* or Escape
-discards the changes.
+*Later when cooling* are `hystUp` and `hystDown`: they delay entering the step from the cooler and
+from the hotter side. Below them is where the step really starts. The window warns of curves that
+may let the laptop get too hot, but only you can decide. *Save* takes effect at once and only
+changes the `Level` lines of that profile in `TPFanControl.ini`; until then, the fan follows the old
+curve. Like *Reload*, it also applies other changes made to the file in the meantime. *Cancel* or
+Escape discards the changes, after asking once.
 
 | Option | |
 | --- | --- |

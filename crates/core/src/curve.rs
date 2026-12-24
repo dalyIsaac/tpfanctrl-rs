@@ -4,14 +4,15 @@ use crate::Config;
 use crate::config::{
     FAHRENHEIT_THRESHOLD, decode, key_and_value, leading_int_spans, level_to_celsius, parse_level,
 };
-use crate::smart::{BIOS, FULL_SPEED, Level};
+use crate::smart::{BIOS, FULL_SPEED, Input, Level, decide};
 use crate::units::Unit;
 
 /// More steps than there are fan levels are of little use, and the chart has to stay usable.
 pub const MAX_LEVELS: usize = 16;
 
-/// The range of the EC's readings.
-pub const MIN_TEMP: i32 = 0;
+/// The range of the EC's readings, except that TPFanCtrl2 takes a second curve that starts at 0 for
+/// none at all.
+pub const MIN_TEMP: i32 = 1;
 pub const MAX_TEMP: i32 = 127;
 
 /// More would keep the fan at the wrong speed over most of the usual temperatures.
@@ -138,6 +139,68 @@ impl Draft {
         possible
     }
 
+    /// The temperatures at which the fan enters a level: from a lower one while it gets hotter, and
+    /// from a higher one while it gets cooler. This holds if the temperature changes gradually.
+    ///
+    /// `None` if that never happens, as for the first and the last level respectively, or if there
+    /// is no single temperature, as in some curves in which the fan gets slower or that use the BIOS.
+    pub fn thresholds(
+        &self,
+        index: usize,
+        full_speed_is_normal: bool,
+    ) -> (Option<i32>, Option<i32>) {
+        let levels = &self.levels;
+        let next = |last: Option<usize>, temp| {
+            let input = Input {
+                levels,
+                temp,
+                current: last.map_or(BIOS, |i| levels[i].fan),
+                last,
+                full_speed_is_normal,
+            };
+            decide(&input).or(last)
+        };
+        // The rules have exceptions, so try everything that can happen instead of repeating them.
+        let temps = MIN_TEMP..=MAX_TEMP;
+        let mut states: Vec<_> = temps
+            .clone()
+            .filter_map(|temp| Some((next(None, temp)?, temp)))
+            .collect();
+        let mut seen = vec![[false; (MAX_TEMP - MIN_TEMP + 1) as usize]; levels.len()];
+        let (mut from_below, mut from_above) = (vec![], vec![]);
+        while let Some((last, temp)) = states.pop() {
+            if std::mem::replace(&mut seen[last][(temp - MIN_TEMP) as usize], true) {
+                continue;
+            }
+            for temp in temp - 1..=temp + 1 {
+                if temps.contains(&temp)
+                    && let Some(new) = next(Some(last), temp)
+                {
+                    if last < index && new >= index {
+                        from_below.push((new, temp));
+                    } else if last > index && new <= index {
+                        from_above.push((new, temp));
+                    }
+                    states.push((new, temp));
+                }
+            }
+        }
+        let unique = |changes: Vec<(usize, i32)>| {
+            let &(new, temp) = changes.first()?;
+            let same = changes.iter().all(|&change| change == (new, temp));
+            (same && new == index).then_some(temp)
+        };
+        // It must not be possible to get past the threshold without entering the level, as if the
+        // fan has the right speed already.
+        let is_seen = |last: usize, temp: i32| seen[last][(temp - MIN_TEMP) as usize];
+        let heating = unique(from_below)
+            .filter(|&t| !(0..index).any(|last| (t..=MAX_TEMP).any(|t| is_seen(last, t))));
+        let cooling = unique(from_above).filter(|&t| {
+            !(index + 1..levels.len()).any(|last| (MIN_TEMP..=t).any(|t| is_seen(last, t)))
+        });
+        (heating, cooling)
+    }
+
     /// Errors first.
     pub fn problems(&self) -> Vec<Problem> {
         let mut problems = vec![];
@@ -213,7 +276,7 @@ fn warnings(levels: &[Level], unit: Unit) -> Vec<String> {
     for same in levels.chunk_by(|a, b| a.temp == b.temp) {
         if same.len() > 1 {
             let temp = unit.format(same[0].temp);
-            warnings.push(format!("There is more than one level for {temp}."));
+            warnings.push(format!("There is more than one step for {temp}."));
         }
     }
     warnings
@@ -226,11 +289,11 @@ fn unit_error(levels: &[Level], unit: Unit) -> Option<String> {
     let limit = unit.format(unit.to_celsius(FAHRENHEIT_THRESHOLD));
     match (unit, is_fahrenheit) {
         (Unit::Celsius, true) => Some(format!(
-            "The lowest level must be below {limit}. Otherwise, the temperatures in the \
+            "The lowest step must be below {limit}. Otherwise, the temperatures in the \
              configuration file would be taken for °F."
         )),
         (Unit::Fahrenheit, false) => Some(format!(
-            "The lowest level must be at {limit} or above. Otherwise, the temperatures in the \
+            "The lowest step must be at {limit} or above. Otherwise, the temperatures in the \
              configuration file would be taken for °C."
         )),
         _ => None,
@@ -292,7 +355,7 @@ pub fn save(
         return Ok(file.to_vec());
     }
     if levels.is_empty() {
-        return Err("A curve needs at least one level.".into());
+        return Err("A curve needs at least one step.".into());
     }
     // The parser finds nothing in such a file, and adding text would make it unreadable.
     if file.contains(&0) {
@@ -616,6 +679,149 @@ mod tests {
     }
 
     #[test]
+    fn thresholds_include_the_hysteresis() {
+        let mut draft = curve(&[(50, 0), (60, 3), (80, 7)]);
+        draft.set_hysteresis(1, 4, 2);
+        assert_eq!(draft.thresholds(0, true), (None, Some(50)));
+        assert_eq!(draft.thresholds(1, true), (Some(64), Some(58)));
+        assert_eq!(draft.thresholds(2, true), (Some(80), None));
+        assert_eq!(draft.thresholds(3, true), (None, None));
+        // The level above starts before this one would, and the level below ends it.
+        draft.set_hysteresis(1, 25, 10);
+        assert_eq!(draft.thresholds(1, true), (None, None));
+    }
+
+    /// The fan leaves the BIOS only at exactly the temperature of a level, unless that has a
+    /// `hyst_down`: then it skips the level.
+    #[test]
+    fn thresholds_below_the_bios() {
+        let mut draft = curve(&[(50, 0), (70, 7), (90, BIOS)]);
+        assert_eq!(draft.thresholds(1, true), (Some(70), Some(70)));
+        assert_eq!(draft.thresholds(2, true), (Some(90), None));
+        draft.set_hysteresis(1, 0, 5);
+        assert_eq!(draft.thresholds(1, true), (Some(70), None));
+    }
+
+    /// Checks what `thresholds` promises for a temperature that changes by up to one degree at a
+    /// time, starting anywhere.
+    fn check_thresholds(draft: &Draft, normal: bool, start: i32, steps: &[i32]) {
+        let levels = draft.levels();
+        let thresholds: Vec<_> = (0..levels.len())
+            .map(|i| draft.thresholds(i, normal))
+            .collect();
+        let mut temp = start;
+        let mut last = None;
+        for step in [0].iter().chain(steps) {
+            temp = (temp + step).clamp(MIN_TEMP, MAX_TEMP);
+            let decision = decide(&Input {
+                levels,
+                temp,
+                current: last.map_or(BIOS, |i: usize| levels[i].fan),
+                last,
+                full_speed_is_normal: normal,
+            });
+            let new = decision.or(last).unwrap();
+            if let Some(last) = last {
+                for (i, &(heating, cooling)) in thresholds.iter().enumerate() {
+                    // The fan enters a level exactly where that was said.
+                    if last < i && heating.is_some() {
+                        assert_eq!(
+                            new >= i,
+                            heating == Some(temp),
+                            "{i} at {temp}, from {last}"
+                        );
+                        assert!(new <= i || heating != Some(temp));
+                    }
+                    if last > i && cooling.is_some() {
+                        assert_eq!(
+                            new <= i,
+                            cooling == Some(temp),
+                            "{i} at {temp}, from {last}"
+                        );
+                        assert!(new >= i || cooling != Some(temp));
+                    }
+                }
+            }
+            last = Some(new);
+        }
+    }
+
+    fn any_curve() -> impl Strategy<Value = Draft> {
+        let fan = prop::sample::select(vec![0, 1, 2, 3, 5, 7, FULL_SPEED, BIOS]);
+        let hyst = || prop_oneof![2 => Just(0), 1 => 0..12];
+        let level = (30..70, fan, hyst(), hyst());
+        (prop::collection::vec(level, 1..6), any::<bool>()).prop_map(|(levels, sorted)| {
+            let mut levels: Vec<_> = levels
+                .into_iter()
+                .map(|(temp, fan, hyst_up, hyst_down)| Level {
+                    temp,
+                    fan,
+                    hyst_up,
+                    hyst_down,
+                })
+                .collect();
+            levels.sort_by_key(|l| l.temp);
+            if sorted {
+                let mut fans: Vec<_> = levels.iter().map(|l| l.fan).collect();
+                fans.sort_unstable();
+                for (level, fan) in levels.iter_mut().zip(fans) {
+                    level.fan = fan;
+                }
+            }
+            let mut config = Config::default();
+            config.profiles[0].levels = levels;
+            Draft::new(&config, 0).unwrap()
+        })
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            cases: 1000,
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        })]
+
+        #[test]
+        fn thresholds_are_what_the_fan_does(
+            draft in any_curve(),
+            normal in any::<bool>(),
+            start in 20..90,
+            // Longer ways in one direction, so that it gets somewhere.
+            ways in prop::collection::vec((-1..=1, 1usize..50), 1..12),
+        ) {
+            let steps: Vec<_> = ways
+                .into_iter()
+                .flat_map(|(step, count)| std::iter::repeat_n(step, count))
+                .collect();
+            check_thresholds(&draft, normal, start, &steps);
+        }
+
+        /// For ordinary curves there is an answer, and it is the obvious one.
+        #[test]
+        fn thresholds_of_ordinary_curves(
+            distances in prop::collection::vec((9..15, 0..5, 0..4), 2..8),
+        ) {
+            let mut config = Config::default();
+            let mut temp = 0;
+            let levels: Vec<_> = distances
+                .into_iter()
+                .zip(0..)
+                .map(|((distance, hyst_up, hyst_down), fan)| {
+                    temp += distance;
+                    Level { temp, fan, hyst_up, hyst_down }
+                })
+                .collect();
+            config.profiles[0].levels = levels.clone();
+            let draft = Draft::new(&config, 0).unwrap();
+            for (i, level) in levels.iter().enumerate() {
+                let heating = (i > 0).then_some(level.temp + level.hyst_up);
+                let cooling = (i + 1 < levels.len()).then_some(level.temp - level.hyst_down);
+                prop_assert_eq!(draft.thresholds(i, true), (heating, cooling));
+            }
+        }
+    }
+
+    #[test]
     fn a_draft_that_is_changed_back_is_unchanged() {
         let mut draft = curve(&[(50, 0), (60, 7)]);
         draft.set(0, 51, 0);
@@ -633,7 +839,7 @@ mod tests {
         assert_eq!(temps(&draft), [50, 69, 70]);
         draft.set(0, i32::MIN, 0);
         draft.set(2, i32::MAX, 7);
-        assert_eq!(temps(&draft), [0, 69, 127]);
+        assert_eq!(temps(&draft), [1, 69, 127]);
         let before = draft.clone();
         draft.set(3, 80, 7);
         draft.set(usize::MAX, 80, 7);
@@ -670,7 +876,25 @@ mod tests {
         draft.set(1, 90, 7);
         draft.set(3, 0, 7);
         draft.set(4, 151, 7);
-        assert_eq!(temps(&draft), [0, 59, 60, 61, 127, 160]);
+        assert_eq!(temps(&draft), [1, 59, 60, 61, 127, 160]);
+    }
+
+    /// TPFanCtrl2 would ignore a second curve that starts there.
+    #[test]
+    fn zero_degrees_only_stay_if_they_are_in_the_file() {
+        let text = "Level=0 1\nLevel=60 7\nLevel2=0 1\nLevel2=60 7\n";
+        let new = edited(text, 1, |d| d.set(0, 0, 2));
+        assert_eq!(new, text.replace("Level2=0 1", "Level2=0 2"));
+        let new = edited(text, 1, |d| d.set(1, 61, 7));
+        assert_eq!(new, text.replace("Level2=60 7", "Level2=61 7"));
+        let new = edited(text, 1, |d| {
+            d.set(0, 5, 1);
+            d.set(0, 0, 1);
+        });
+        assert_eq!(new, text.replace("Level2=0 1", "Level2=1 1"));
+        let mut draft = curve(&[(50, 0)]);
+        draft.add(0, 0);
+        assert_eq!(temps(&draft), [1, 50]);
     }
 
     #[test]
@@ -705,7 +929,7 @@ mod tests {
         assert_eq!(draft.add(60, 3), Some(2));
         assert_eq!(draft.add(i32::MAX, 5), Some(5));
         assert_eq!(draft.add(i32::MIN, 0), Some(0));
-        assert_eq!(temps(&draft), [0, 50, 55, 59, 60, 61, 126, 127]);
+        assert_eq!(temps(&draft), [1, 50, 55, 59, 60, 61, 126, 127]);
     }
 
     #[test]
@@ -786,6 +1010,11 @@ mod tests {
         assert_eq!(draft.problems(), []);
         draft.set_hysteresis(1, 6, 0);
         assert_eq!(draft.problems().len(), 1);
+
+        // A higher level can be reached before a lower one.
+        let mut draft = curve(&[(50, 0), (65, 3), (68, 7)]);
+        draft.set_hysteresis(1, 10, 0);
+        assert_eq!(draft.problems(), []);
     }
 
     #[test]
@@ -807,7 +1036,7 @@ mod tests {
     fn warns_about_equal_temperatures() {
         check_warnings(
             &[(50, 0), (60, 1), (60, 2), (60, 3), (70, 7)],
-            &["There is more than one level for 60 °C."],
+            &["There is more than one step for 60 °C."],
         );
     }
 
@@ -1435,7 +1664,7 @@ mod tests {
 
         #[test]
         fn edits_keep_the_curve_valid(
-            levels in prop::collection::btree_map(0..=127, 0..=7u8, 1..20),
+            levels in prop::collection::btree_map(1..=127, 0..=7u8, 1..20),
             edits in prop::collection::vec(edit(), 1..30),
         ) {
             let mut draft = curve(&levels.into_iter().collect::<Vec<_>>());

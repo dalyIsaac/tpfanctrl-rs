@@ -1,7 +1,9 @@
+mod files;
 mod pawnio;
 mod system;
 mod tray;
 
+pub use files::*;
 pub use pawnio::{open_ec, run_watchdog};
 pub use system::*;
 pub use tray::Tray;

@@ -15,6 +15,8 @@ use crate::controller::SaveCurve;
 const RANGE: Range = (30, 100);
 /// How far from the middle of a step it can still be grabbed.
 const GRAB_DISTANCE: f32 = 12.0;
+/// How long it is shown that a curve has been saved.
+const NOTE_TIME: Duration = Duration::from_secs(8);
 
 pub struct Editor {
     draft: Draft,
@@ -27,12 +29,26 @@ pub struct Editor {
     /// The controller has been asked to save. Until it answers, nothing can be changed.
     saving: bool,
     error: Option<String>,
-    warned_of_exit: bool,
+    /// The user has been told that this discards the changes. Any other action resets it.
+    asked: Option<Leave>,
+    /// The editor as a whole, to know whether a key is for it.
+    focus: FocusHandle,
     plot: Rc<Cell<Bounds<Pixels>>>,
     panel_scroll: ScrollHandle,
 }
 
+/// The ways to lose changes.
+#[derive(Clone, Copy, PartialEq)]
+enum Leave {
+    Cancel,
+    Exit,
+}
+
 struct Drag {
+    index: usize,
+    /// Where the mouse and the chart were last.
+    mouse: Point<Pixels>,
+    plot: Bounds<Pixels>,
     /// From the middle of the step to the mouse, so that a click does not move it.
     offset: Point<Pixels>,
     before: Level,
@@ -48,7 +64,8 @@ impl Editor {
             drag: None,
             saving: false,
             error: None,
-            warned_of_exit: false,
+            asked: None,
+            focus: cx.focus_handle(),
             plot: Rc::default(),
             panel_scroll: ScrollHandle::new(),
             draft,
@@ -65,12 +82,16 @@ impl Editor {
         chart::place(self.plot.get(), (x, chart::level_height(level.fan)))
     }
 
-    /// The temperature and fan level at a position in the window.
-    fn at(&self, position: Point<Pixels>) -> (i32, u8) {
+    /// The temperature and fan level at a position in the window. `None` if there is no space for
+    /// the chart.
+    fn at(&self, position: Point<Pixels>) -> Option<(i32, u8)> {
         let plot = self.plot.get();
+        if plot.size.width <= px(0.0) || plot.size.height <= px(0.0) {
+            return None;
+        }
         let x = (position.x - plot.left()) / plot.size.width;
         let y = (position.y - plot.top()) / plot.size.height;
-        (chart::temp_at(self.range, x), chart::fan_at(y))
+        Some((chart::temp_at(self.range, x), chart::fan_at(y)))
     }
 
     fn step_at(&self, position: Point<Pixels>) -> Option<usize> {
@@ -87,7 +108,7 @@ impl Editor {
 
     fn changed(&mut self) {
         self.error = None;
-        self.warned_of_exit = false;
+        self.asked = None;
         if self.drag.is_none() {
             self.range = chart::edit_range(self.draft.levels(), self.range);
         }
@@ -95,8 +116,22 @@ impl Editor {
 
     fn fail(&mut self, error: impl Into<String>) {
         self.error = Some(error.into());
+        self.asked = None;
         // It is below the numbers, which can be all there is space for.
         self.panel_scroll.scroll_to_bottom();
+    }
+
+    /// Whether to go on although that discards the changes. The first time, it warns instead.
+    fn confirm(&mut self, leave: Leave) -> bool {
+        if !self.draft.is_changed() || self.asked == Some(leave) {
+            return true;
+        }
+        self.fail(match leave {
+            Leave::Cancel => "Not saved yet. Cancel again to discard the changes.",
+            Leave::Exit => "Not saved yet. Exit again to discard the changes.",
+        });
+        self.asked = Some(leave);
+        false
     }
 
     /// Adds a step next to the selected one if possible, or else where there is space.
@@ -174,6 +209,10 @@ impl MainView {
         }
     }
 
+    pub(super) fn edited_profile(&self) -> Option<usize> {
+        self.editor.as_ref().map(|e| e.draft.profile())
+    }
+
     fn close_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.editor = None;
         window.focus(&self.edit_button, cx);
@@ -182,9 +221,13 @@ impl MainView {
 
     fn cancel_editing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // What is being saved can no longer be cancelled.
-        if self.editor.as_ref().is_some_and(|e| !e.saving) {
+        let Some(editor) = self.editor.as_mut().filter(|e| !e.saving) else {
+            return;
+        };
+        if editor.confirm(Leave::Cancel) {
             self.close_editor(window, cx);
         }
+        cx.notify();
     }
 
     /// Whether the configuration no longer has the curve that is being edited.
@@ -222,17 +265,20 @@ impl MainView {
         }
     }
 
-    /// Whether to exit. With unsaved changes, only when asked twice.
-    pub(super) fn confirm_exit(&mut self, cx: &mut Context<Self>) -> bool {
-        match &mut self.editor {
-            Some(e) if e.draft.is_changed() && !e.saving && !e.warned_of_exit => {
-                e.warned_of_exit = true;
-                e.fail("Not saved yet. Choose Exit again to discard the changes.");
-                cx.notify();
-                false
-            }
-            _ => true,
+    /// Ends the program, unless there are unsaved changes and this is the first attempt. Returns
+    /// whether it ends.
+    pub(super) fn exit(&mut self, cx: &mut Context<Self>) -> bool {
+        let ends = match &mut self.editor {
+            // Saving can still fail. Once it has succeeded, the program ends.
+            Some(e) if e.saving => e.asked.replace(Leave::Exit) == Some(Leave::Exit),
+            Some(e) => e.confirm(Leave::Exit),
+            None => true,
+        };
+        if ends {
+            self.send(Msg::Shutdown(None));
         }
+        cx.notify();
+        ends
     }
 
     fn change(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Draft, usize)) {
@@ -260,7 +306,10 @@ impl MainView {
                 editor.selected = index;
                 window.focus(&editor.steps[index], cx);
             }
-            None => editor.fail("There is no room for another step here."),
+            None if editor.draft.levels().len() >= MAX_LEVELS => {
+                editor.fail(format!("A curve can have at most {MAX_LEVELS} steps."));
+            }
+            None => editor.fail("There is no temperature left for another step."),
         }
         cx.notify();
     }
@@ -291,6 +340,7 @@ impl MainView {
         if let Some(editor) = &mut self.editor {
             editor.drag = None;
             editor.error = None;
+            editor.asked = None;
             editor.saving = true;
         }
         cx.notify();
@@ -311,11 +361,21 @@ impl MainView {
     ) {
         match result {
             Ok(config) => {
+                let editor = self.editor.as_ref();
+                let exit = editor.is_some_and(|e| e.asked == Some(Leave::Exit));
+                if let Some(editor) = editor {
+                    let profile = config.profiles.get(editor.draft.profile());
+                    let name = profile.map_or("", |p| &p.name);
+                    self.show_note(format!("The curve of {name} is saved."), cx);
+                }
                 // The next update has it, too, but reading the EC first takes a moment.
                 if let Some(update) = &mut self.current {
                     update.config = config;
                 }
                 self.close_editor(window, cx);
+                if exit {
+                    self.send(Msg::Shutdown(None));
+                }
             }
             Err(error) => {
                 if let Some(editor) = &mut self.editor {
@@ -325,6 +385,18 @@ impl MainView {
                 cx.notify();
             }
         }
+    }
+
+    /// The curve shown can be another one than the one that was saved.
+    fn show_note(&mut self, text: String, cx: &mut Context<Self>) {
+        let hide = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(NOTE_TIME).await;
+            let _ = this.update(cx, |this, cx| {
+                this.note = None;
+                cx.notify();
+            });
+        });
+        self.note = Some((text.into(), hide));
     }
 
     /// Returns whether the key was for the editor.
@@ -337,18 +409,32 @@ impl MainView {
         let Some(editor) = &mut self.editor else {
             return false;
         };
+        let key = event.keystroke.key.as_str();
+        // Other keys would select another step or move this one away from the mouse.
+        if editor.drag.is_some() {
+            if key == "escape"
+                && let Some(drag) = editor.drag.take()
+            {
+                let before = drag.before;
+                editor.draft.set(drag.index, before.temp, before.fan);
+                editor.changed();
+                cx.notify();
+            }
+            return true;
+        }
         if event.keystroke.modifiers.modified() {
             return false;
         }
-        let key = event.keystroke.key.as_str();
-        if let Some(drag) = &editor.drag {
-            if key == "escape" {
-                let before = drag.before;
-                editor.drag = None;
-                self.change(cx, |draft, index| draft.set(index, before.temp, before.fan));
+        // Holding it after a drag must not also discard the changes.
+        if key == "escape" {
+            if !event.is_held {
+                self.cancel_editing(window, cx);
             }
-            // Other keys would move the step away from the mouse.
-            return key != "tab";
+            return true;
+        }
+        // Not on buttons that have nothing to do with the curve.
+        if !self.focus.is_focused(window) && !editor.focus.contains_focused(window, cx) {
+            return false;
         }
         match key {
             "left" => self.change(cx, |draft, index| move_temp(draft, index, -1)),
@@ -364,7 +450,6 @@ impl MainView {
                     window.focus(&editor.steps[editor.selected], cx);
                 }
             }
-            "escape" => self.cancel_editing(window, cx),
             _ => return false,
         }
         true
@@ -398,6 +483,9 @@ impl MainView {
         if let Some(index) = editor.step_at(event.position) {
             editor.selected = index;
             editor.drag = Some(Drag {
+                index,
+                mouse: event.position,
+                plot: editor.plot.get(),
                 offset: event.position - editor.position(editor.level()),
                 before: editor.level(),
             });
@@ -405,9 +493,11 @@ impl MainView {
             // Otherwise the window takes the focus.
             window.prevent_default();
             cx.notify();
-        } else if event.click_count == 2 && editor.plot.get().contains(&event.position) {
+        } else if event.click_count == 2
+            && editor.plot.get().contains(&event.position)
+            && let Some(at) = editor.at(event.position)
+        {
             // A single click would add steps by accident.
-            let at = editor.at(event.position);
             self.add_step(Some(at), window, cx);
             window.prevent_default();
         }
@@ -417,15 +507,32 @@ impl MainView {
         let Some(editor) = &mut self.editor else {
             return;
         };
-        let Some(drag) = &editor.drag else {
+        if editor.drag.is_none() {
             return;
-        };
+        }
         if event.pressed_button != Some(MouseButton::Left) {
             // The button was released where we were not told, for example over another window.
             return self.end_drag(cx);
         }
-        let (temp, fan) = editor.at(event.position - drag.offset);
-        self.change(cx, |draft, index| draft.set(index, temp, fan));
+        let Some(mut drag) = editor.drag.take() else {
+            return;
+        };
+        let plot = editor.plot.get();
+        if drag.plot != plot {
+            // The chart has moved, for example because of a fault, and not the mouse.
+            let level = editor.draft.levels()[drag.index];
+            drag.offset = drag.mouse - editor.position(level);
+            drag.plot = plot;
+        }
+        drag.mouse = event.position;
+        let at = editor.at(event.position - drag.offset);
+        let index = drag.index;
+        editor.drag = Some(drag);
+        if let Some((temp, fan)) = at {
+            editor.draft.set(index, temp, fan);
+            editor.changed();
+            cx.notify();
+        }
     }
 
     fn end_drag(&mut self, cx: &mut Context<Self>) {
@@ -439,7 +546,9 @@ impl MainView {
 
     /// Tab moves the focus from step to step.
     pub(super) fn select_focused_step(&mut self, window: &Window) {
-        if let Some(editor) = &mut self.editor {
+        if let Some(editor) = &mut self.editor
+            && editor.drag.is_none()
+        {
             let steps = &editor.steps[..editor.draft.levels().len()];
             if let Some(focused) = steps.iter().position(|step| step.is_focused(window)) {
                 editor.selected = focused;
@@ -504,8 +613,9 @@ impl MainView {
         Some(
             card(theme)
                 .debug_selector(|| "editor".into())
+                .track_focus(&editor.focus)
                 .flex_1()
-                .min_h_0()
+                .min_h(px(170.0))
                 .flex()
                 .flex_col()
                 .gap_4()
@@ -609,16 +719,19 @@ impl MainView {
                     .whitespace_nowrap()
                     .child(label)
             });
-        let temp_labels = (range.0..=range.1).step_by(10).map(|temp| {
-            div()
-                .absolute()
-                .left(relative(chart::curve_x(range, temp)))
-                .w(px(40.0))
-                .ml(px(-20.0))
-                .bottom_0()
-                .text_center()
-                .child(unit.from_celsius(temp).to_string())
-        });
+        let temp_labels = chart::temp_labels(range, unit)
+            .into_iter()
+            .map(|(x, label)| {
+                div()
+                    .debug_selector(move || format!("label-{label}"))
+                    .absolute()
+                    .left(relative(x))
+                    .w(px(40.0))
+                    .ml(px(-20.0))
+                    .bottom_0()
+                    .text_center()
+                    .child(label.to_string())
+            });
 
         div()
             .flex_1()
@@ -680,39 +793,62 @@ impl MainView {
     ) -> Stateful<Div> {
         type Change = fn(&mut Draft, usize, i32);
         let level = editor.level();
-        let rows: [(&'static str, String, Change); 4] = [
-            ("Temperature", unit.format(level.temp), move_temp),
-            ("Fan", smart::describe_level(level.fan), move_fan),
+        // The fan never enters the first step from a cooler one, nor the last from a hotter one.
+        // What a file says there can still be removed.
+        let is_first = editor.selected == 0;
+        let is_last = editor.selected + 1 == editor.draft.levels().len();
+        let rows: [(&'static str, String, Change, bool, bool); 4] = [
+            (
+                "Temperature",
+                unit.format(level.temp),
+                move_temp,
+                true,
+                true,
+            ),
+            (
+                "Fan",
+                smart::describe_level(level.fan),
+                move_fan,
+                true,
+                true,
+            ),
             (
                 "Later when heating",
                 format_difference(unit, level.hyst_up),
                 change_hyst_up,
+                !is_first || level.hyst_up > 0,
+                !is_first,
             ),
             (
                 "Later when cooling",
                 format_difference(unit, level.hyst_down),
                 change_hyst_down,
+                !is_last || level.hyst_down > 0,
+                !is_last,
             ),
         ];
-        let rows = rows.into_iter().map(|(label, value, change)| {
-            let step = |sign: &'static str, by| {
+        let rows = rows.into_iter().map(|(label, value, change, less, more)| {
+            let step = |sign: &'static str, by, enabled| {
                 let id = SharedString::from(format!("{label} {sign}"));
-                button_if(!editor.saving, id.clone(), sign, theme)
+                let enabled = enabled && !editor.saving;
+                button_if(enabled, id.clone(), sign, theme)
                     .debug_selector(move || id.into())
                     .w(px(26.0))
                     .px_0()
                     .py_0()
                     .text_center()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.change(cx, |draft, index| change(draft, index, by));
-                    }))
+                    .when(enabled, |button| {
+                        button.on_click(cx.listener(move |this, _, _, cx| {
+                            this.change(cx, |draft, index| change(draft, index, by));
+                        }))
+                    })
             };
             div()
                 .flex_none()
                 .flex()
                 .items_center()
                 .child(div().flex_1().text_color(theme.muted).child(label))
-                .child(step("−", -1))
+                .child(step("−", -1, less))
                 .child(
                     div()
                         .debug_selector({
@@ -724,8 +860,18 @@ impl MainView {
                         .text_center()
                         .child(value),
                 )
-                .child(step("+", 1))
+                .child(step("+", 1, more))
         });
+
+        let normal = self
+            .current
+            .as_ref()
+            .is_some_and(|u| u.config.full_speed_is_normal);
+        let (heating, cooling) = editor.draft.thresholds(editor.selected, normal);
+        let heating = heating.map(|temp| format!("Heating: from {}.", unit.format(temp)));
+        let cooling = cooling.map(|temp| format!("Cooling: from {}.", unit.format(temp)));
+        let starts: Vec<_> = heating.into_iter().chain(cooling).collect();
+        let starts = starts.join(" ");
 
         let mut messages = vec![];
         if let Some(error) = &editor.error {
@@ -789,6 +935,16 @@ impl MainView {
                     .gap(px(2.0))
                     .text_xs()
                     .line_height(px(16.0))
+                    .child(
+                        div()
+                            .debug_selector({
+                                let starts = starts.clone();
+                                move || starts
+                            })
+                            // Also without text, so that nothing below moves.
+                            .h(px(16.0))
+                            .child(starts),
+                    )
                     .children(messages)
                     .children(hint),
             )
@@ -854,7 +1010,7 @@ fn save_button(enabled: bool, saving: bool, theme: Theme) -> Stateful<Div> {
     if !enabled {
         return button_if(false, "save", "Save", theme);
     }
-    plain_button("save", "Save", theme)
+    plain_button("save", if saving { "Saving…" } else { "Save" }, theme)
         .bg(theme.accent)
         .border_color(theme.accent)
         .text_color(theme.on_accent)
@@ -932,6 +1088,21 @@ mod tests {
 
         fn error(&mut self) -> Option<String> {
             self.with(|view| view.editor.as_ref().unwrap().error.clone())
+        }
+
+        fn curve_hysteresis(&mut self, index: usize) -> (i32, i32) {
+            self.with(|view| {
+                let level = view.editor.as_ref().unwrap().draft.levels()[index];
+                (level.hyst_up, level.hyst_down)
+            })
+        }
+
+        fn key(&mut self, key: &'static str, is_held: bool) {
+            self.cx.simulate_event(KeyDownEvent {
+                keystroke: gpui::Keystroke::parse(key).unwrap(),
+                is_held,
+                prefer_character_input: false,
+            });
         }
 
         fn update(&mut self, config: &str) {
@@ -1115,7 +1286,7 @@ mod tests {
         }
         let curve = f.curve();
         assert!(curve.len() > 5 && curve.len() <= MAX_LEVELS, "{curve:?}");
-        assert!(f.error().unwrap().contains("no room"));
+        assert!(f.error().unwrap().contains("at most 16 steps"));
         press(&mut f.cx, "delete");
         assert_eq!(f.curve().len(), curve.len() - 1);
         assert_eq!(f.error(), None);
@@ -1154,6 +1325,8 @@ mod tests {
         );
         assert_eq!(f.curve().len(), 3);
         press(&mut f.cx, "escape");
+        assert!(f.is_open(), "there are changes");
+        press(&mut f.cx, "escape");
         assert!(!f.is_open());
         press(&mut f.cx, "enter");
         assert!(f.is_open(), "the focus is back on the button");
@@ -1183,11 +1356,7 @@ mod tests {
     fn holding_delete_removes_one_step(cx: &mut TestAppContext) {
         let mut f = edit(cx, TWO_PROFILES);
         for is_held in [false, true, true] {
-            f.cx.simulate_event(KeyDownEvent {
-                keystroke: gpui::Keystroke::parse("delete").unwrap(),
-                is_held,
-                prefer_character_input: false,
-            });
+            f.key("delete", is_held);
         }
         assert_eq!(f.curve().len(), 2);
     }
@@ -1224,7 +1393,8 @@ mod tests {
         assert_eq!(request.levels[1], Level::new(61, 3));
         // Meanwhile nothing changes.
         press(&mut f.cx, "right delete escape");
-        click(&mut f.cx, "Save");
+        assert!(!f.shown("Save"));
+        click(&mut f.cx, "Saving…");
         click(&mut f.cx, "Add step");
         click(&mut f.cx, "Cancel");
         assert!(f.is_open() && f.messages.try_recv().is_err());
@@ -1269,6 +1439,11 @@ mod tests {
     fn cancel_discards_the_changes(cx: &mut TestAppContext) {
         let mut f = edit(cx, TWO_PROFILES);
         press(&mut f.cx, "right");
+        click(&mut f.cx, "Cancel");
+        assert!(f.shown("Not saved yet. Cancel again to discard the changes."));
+        press(&mut f.cx, "right");
+        click(&mut f.cx, "Cancel");
+        assert!(f.is_open(), "there was another change");
         click(&mut f.cx, "Cancel");
         assert!(!f.is_open());
         assert!(f.messages.try_recv().is_err());
@@ -1380,6 +1555,242 @@ mod tests {
         assert_eq!(f.curve(), [(41, 1), (70, 7)]);
         click(&mut f.cx, "Save");
         assert!(f.messages.try_recv().is_err());
+    }
+
+    #[gpui::test]
+    fn a_chart_that_moves_does_not_change_the_step(cx: &mut TestAppContext) {
+        let mut f = edit(cx, TWO_PROFILES);
+        f.cx.simulate_resize(size(px(720.0), px(560.0)));
+        let (from, to) = (f.at(60, 3), f.at(65, 4));
+        f.mouse_down(from);
+        f.drag_to(to);
+        let before = f.cx.debug_bounds("edit-chart").unwrap();
+        f.with(|view| {
+            let snapshot = &mut view.current.as_mut().unwrap().snapshot;
+            snapshot.fault = Some("fault".into());
+            snapshot.mode = Mode::Manual;
+        });
+        assert_ne!(f.cx.debug_bounds("edit-chart").unwrap(), before);
+        f.drag_to(to);
+        assert_eq!(f.curve()[1], (65, 4));
+        f.cx.simulate_resize(size(px(900.0), px(800.0)));
+        f.drag_to(to + gpui::point(px(1.0), px(1.0)));
+        assert_eq!(f.curve()[1], (65, 4));
+        // From there, it still follows the mouse.
+        let (now, next) = (f.at(65, 4), f.at(70, 6));
+        f.drag_to(to + (next - now));
+        assert_eq!(f.curve()[1], (70, 6));
+        f.mouse_up(to);
+        assert_eq!(f.curve(), [(50, 0), (70, 6), (80, 7)]);
+    }
+
+    #[gpui::test]
+    fn no_space_for_the_chart_is_no_position(cx: &mut TestAppContext) {
+        let mut f = edit(cx, TWO_PROFILES);
+        let at = f.with(|view| {
+            let editor = view.editor.as_mut().unwrap();
+            editor.plot.set(Bounds::default());
+            editor.at(Point::default())
+        });
+        assert_eq!(at, None);
+    }
+
+    #[gpui::test]
+    fn tab_does_not_change_the_step_during_a_drag(cx: &mut TestAppContext) {
+        let mut f = edit(cx, TWO_PROFILES);
+        let (from, to, later) = (f.at(60, 3), f.at(65, 4), f.at(66, 5));
+        f.mouse_down(from);
+        f.drag_to(to);
+        press(&mut f.cx, "tab");
+        assert_eq!(f.selected(), 1);
+        f.mouse_up(to);
+        assert_eq!(f.selected(), 1);
+        f.mouse_down(to);
+        // Not even if the focus gets lost in another way.
+        f.window
+            .update(&mut f.cx, |view, window, cx| {
+                window.focus(&view.editor.as_ref().unwrap().steps[2], cx)
+            })
+            .unwrap();
+        f.drag_to(later);
+        assert_eq!(f.selected(), 1);
+        assert_eq!(f.curve(), [(50, 0), (66, 5), (80, 7)]);
+        press(&mut f.cx, "escape");
+        assert_eq!(f.curve(), [(50, 0), (65, 4), (80, 7)]);
+    }
+
+    #[gpui::test]
+    fn holding_escape_only_undoes_the_drag(cx: &mut TestAppContext) {
+        let mut f = edit(cx, TWO_PROFILES);
+        press(&mut f.cx, "right");
+        let (from, to) = (f.at(60, 3), f.at(65, 4));
+        f.mouse_down(from);
+        f.drag_to(to);
+        for is_held in [false, true, true, true] {
+            f.key("escape", is_held);
+        }
+        assert_eq!(f.curve(), [(51, 0), (60, 3), (80, 7)]);
+        assert_eq!(f.error(), None);
+        for is_held in [false, true, true] {
+            f.key("escape", is_held);
+        }
+        assert!(f.is_open() && f.error().unwrap().contains("Cancel again"));
+    }
+
+    #[gpui::test]
+    fn keys_for_other_buttons_do_not_change_the_curve(cx: &mut TestAppContext) {
+        let mut f = edit(cx, TWO_PROFILES);
+        let before = f.curve();
+        // From the first step over Cancel, Remove step and Add step to Manual.
+        press(&mut f.cx, "shift-tab shift-tab shift-tab shift-tab");
+        press(&mut f.cx, "delete right up pagedown");
+        assert_eq!((f.curve(), f.selected()), (before.clone(), 0));
+        click(&mut f.cx, "mode-Cool");
+        press(&mut f.cx, "delete left down");
+        assert_eq!(f.curve(), before);
+        // In the editor and on the window they work.
+        click(&mut f.cx, "Later when cooling +");
+        press(&mut f.cx, "right");
+        assert_eq!(f.curve()[0], (51, 0));
+        f.window
+            .update(&mut f.cx, |view, window, cx| window.focus(&view.focus, cx))
+            .unwrap();
+        press(&mut f.cx, "delete");
+        assert_eq!(f.curve().len(), 2);
+    }
+
+    #[gpui::test]
+    fn says_when_a_step_starts(cx: &mut TestAppContext) {
+        let mut f = edit(cx, TWO_PROFILES);
+        assert!(
+            f.shown("Cooling: from 50 °C."),
+            "nothing is below the first"
+        );
+        click(&mut f.cx, "Later when heating +");
+        assert_eq!(f.curve_hysteresis(0), (0, 0));
+        press(&mut f.cx, "pagedown");
+        click(&mut f.cx, "Later when heating +");
+        click(&mut f.cx, "Later when cooling +");
+        click(&mut f.cx, "Later when cooling +");
+        assert!(f.shown("Heating: from 61 °C. Cooling: from 58 °C."));
+        press(&mut f.cx, "pagedown");
+        assert!(f.shown("Heating: from 80 °C."));
+        click(&mut f.cx, "Later when cooling +");
+        assert_eq!(f.curve_hysteresis(2), (0, 0), "nothing is above the last");
+        // Two steps at the same level: the fan does not notice.
+        press(&mut f.cx, "pageup pageup up up up pagedown");
+        assert!(!f.shown("Heating: from 61 °C."));
+    }
+
+    #[gpui::test]
+    fn useless_hysteresis_from_a_file_can_be_removed(cx: &mut TestAppContext) {
+        let mut f = edit(cx, "Active=2\nLevel=50 0 2 0\nLevel=60 7 0 1\n");
+        click(&mut f.cx, "Later when heating +");
+        click(&mut f.cx, "Later when heating −");
+        click(&mut f.cx, "Later when heating −");
+        assert_eq!(f.curve_hysteresis(0), (0, 0));
+        press(&mut f.cx, "pagedown");
+        click(&mut f.cx, "Later when cooling −");
+        assert_eq!(f.curve_hysteresis(1), (0, 0));
+    }
+
+    #[gpui::test]
+    fn hints_name_the_curve_that_is_used(cx: &mut TestAppContext) {
+        let mut f = edit(cx, TWO_PROFILES);
+        assert!(f.shown("The fan follows the saved curve."));
+        f.with(|view| view.current.as_mut().unwrap().snapshot.profile = 1);
+        assert!(f.shown("The fan follows the saved curve of Cool."));
+        f.with(|view| view.current.as_mut().unwrap().snapshot.mode = Mode::Bios);
+        assert!(f.shown("The firmware controls the fan."));
+        f.with(|view| view.current.as_mut().unwrap().snapshot.mode = Mode::Smart);
+        press(&mut f.cx, "right");
+        let request = f.save();
+        f.answer(request, Ok(TWO_PROFILES));
+        // The curve of Cool is shown now, so it must be said that the other one was saved.
+        assert!(f.shown("The curve of Quiet is saved."));
+        assert!(f.shown("The fan follows the curve below."));
+        f.cx.executor().advance_clock(NOTE_TIME);
+        f.with(|_| {});
+        assert!(!f.shown("The curve of Quiet is saved."));
+    }
+
+    #[gpui::test]
+    fn labels_are_round_in_fahrenheit(cx: &mut TestAppContext) {
+        let mut f = edit(cx, "Active=2\nLevel=122 0\nLevel=140 3\n");
+        assert!(f.shown("label-100") && f.shown("label-200"));
+        assert!(!f.shown("label-86"));
+    }
+
+    #[gpui::test]
+    fn exit_warns_again_after_a_failed_save(cx: &mut TestAppContext) {
+        let mut f = edit(cx, TWO_PROFILES);
+        press(&mut f.cx, "right");
+        click(&mut f.cx, "Exit");
+        let request = f.save();
+        f.answer(request, Err("The disk is full."));
+        click(&mut f.cx, "Exit");
+        assert!(f.messages.try_recv().is_err());
+        assert!(f.error().unwrap().contains("Exit again"));
+        click(&mut f.cx, "Temperature +");
+        click(&mut f.cx, "Exit");
+        assert!(f.messages.try_recv().is_err(), "there was another change");
+        click(&mut f.cx, "Cancel");
+        assert!(f.is_open(), "and this is another question");
+        click(&mut f.cx, "Exit");
+        click(&mut f.cx, "Exit");
+        assert!(matches!(f.messages.try_recv(), Ok(Msg::Shutdown(None))));
+    }
+
+    #[gpui::test]
+    fn exit_waits_for_saving(cx: &mut TestAppContext) {
+        let mut f = edit(cx, TWO_PROFILES);
+        press(&mut f.cx, "right");
+        let request = f.save();
+        click(&mut f.cx, "Exit");
+        assert!(f.messages.try_recv().is_err());
+        assert_eq!(f.error(), None, "there is nothing to decide yet");
+        f.answer(request, Err("The disk is full."));
+        assert!(
+            f.messages.try_recv().is_err() && f.is_open(),
+            "it was not saved"
+        );
+        click(&mut f.cx, "Exit");
+        assert!(f.messages.try_recv().is_err(), "that is news to the user");
+        let request = f.save();
+        click(&mut f.cx, "Exit");
+        f.answer(request, Ok(TWO_PROFILES));
+        assert!(matches!(f.messages.try_recv(), Ok(Msg::Shutdown(None))));
+        // It does not wait for ever.
+        click(&mut f.cx, "Edit curve");
+        press(&mut f.cx, "right");
+        let _request = f.save();
+        click(&mut f.cx, "Exit");
+        click(&mut f.cx, "Exit");
+        assert!(matches!(f.messages.try_recv(), Ok(Msg::Shutdown(None))));
+    }
+
+    #[gpui::test]
+    fn saving_after_the_warning_does_not_exit(cx: &mut TestAppContext) {
+        let mut f = edit(cx, TWO_PROFILES);
+        press(&mut f.cx, "right");
+        click(&mut f.cx, "Exit");
+        let request = f.save();
+        f.answer(request, Ok(TWO_PROFILES));
+        assert!(f.messages.try_recv().is_err() && !f.is_open());
+    }
+
+    /// On Windows, this only hides the window.
+    #[cfg(not(windows))]
+    #[gpui::test]
+    fn closing_the_window_asks_like_exit(cx: &mut TestAppContext) {
+        let mut f = edit(cx, TWO_PROFILES);
+        press(&mut f.cx, "right");
+        assert!(!f.cx.simulate_close());
+        f.cx.run_until_parked();
+        assert!(f.messages.try_recv().is_err());
+        assert!(f.error().unwrap().contains("Exit again"));
+        f.cx.simulate_close();
+        assert!(matches!(f.messages.try_recv(), Ok(Msg::Shutdown(None))));
     }
 
     #[gpui::test]
