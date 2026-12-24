@@ -42,7 +42,8 @@ Assert 'the installed program runs' (-not $process.HasExited)
 $module = Join-Path $target 'LpcACPIEC.bin'
 [IO.File]::WriteAllText($module, 'old')
 $action = New-ScheduledTaskAction -Execute $exe -Argument '"--demo" "--minimized"'
-[void](Register-ScheduledTask -TaskName tpfanctrl -Action $action)
+$settings = New-ScheduledTaskSettingsSet -Disable
+[void](Register-ScheduledTask -TaskName tpfanctrl -Action $action -Settings $settings)
 Invoke-Setup '-SkipPawnIO', '-Startup'
 Assert 'updating ends the running program' $process.HasExited
 Assert 'it handed the fan back' (Select-String -Path $log -Pattern 'Exit: fan set to' -Quiet)
@@ -51,6 +52,8 @@ Assert 'updating replaces files' (
     (Get-FileHash $module).Hash -eq (Get-FileHash (Join-Path $release 'LpcACPIEC.bin')).Hash)
 $arguments = (Get-ScheduledTask -TaskName tpfanctrl).Actions[0].Arguments
 Assert 'updating keeps the startup task' ($arguments -eq '"--demo" "--minimized"')
+Assert 'the startup task is enabled' (
+    (Get-ScheduledTask -TaskName tpfanctrl).State -ne 'Disabled')
 Start-Sleep 10
 $running = Get-CimInstance Win32_Process -Filter "Name='tpfanctrl.exe'"
 Assert 'it starts with the options of the task' ($running.CommandLine -like '*--demo*--minimized*')

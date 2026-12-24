@@ -82,9 +82,6 @@ function Get-StartupTask {
 }
 
 function Install-Tpfanctrl {
-    if (-not [Environment]::Is64BitProcess) {
-        throw 'This is a 32-bit PowerShell, which has another "Program Files". Use the 64-bit one.'
-    }
     if ($PSScriptRoot -eq $target) {
         throw 'Run the setup.ps1 of the release you want to install, not the installed one.'
     }
@@ -104,16 +101,26 @@ function Install-Tpfanctrl {
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot $file) -Destination $target -Force
     }
     $config = Join-Path $PSScriptRoot 'TPFanControl.ini'
-    if ((Test-Path -LiteralPath $config) -and
-        -not (Test-Path -LiteralPath (Join-Path $target 'TPFanControl.ini'))) {
-        Copy-Item -LiteralPath $config -Destination $target
-        Write-Host 'Copied your TPFanControl.ini'
+    if (Test-Path -LiteralPath $config) {
+        # If saving was interrupted, there is only the second, which the program restores.
+        $installed = 'TPFanControl.ini', 'TPFanControl.ini.tmp-old' |
+            Where-Object { Test-Path -LiteralPath (Join-Path $target $_) }
+        if ($installed) {
+            Write-Host 'Kept the installed TPFanControl.ini, not the one next to setup.ps1'
+        }
+        else {
+            Copy-Item -LiteralPath $config -Destination $target
+            Write-Host 'Copied your TPFanControl.ini'
+        }
     }
     Write-Host "Installed in $target"
 
     # Creating the task again would lose options such as --force.
     $task = Get-StartupTask
-    if ($Startup -and $task) { Write-Host 'Kept the existing startup task' }
+    if ($Startup -and $task) {
+        [void]($task | Enable-ScheduledTask)
+        Write-Host "Kept the existing startup task, for the user $($task.Principal.UserId)"
+    }
     elseif ($Startup) {
         # It confirms this in a message box.
         $process = Start-Process $exe -ArgumentList '--install-startup', '--minimized' -Wait -PassThru
@@ -155,6 +162,9 @@ if (-not (Test-Administrator)) {
 
 $code = 0
 try {
+    if (-not [Environment]::Is64BitProcess) {
+        throw 'This is a 32-bit PowerShell, which has another "Program Files". Use the 64-bit one.'
+    }
     if ($Uninstall) { Uninstall-Tpfanctrl } else { Install-Tpfanctrl }
 }
 catch {
