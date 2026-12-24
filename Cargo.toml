@@ -1,0 +1,23 @@
+[workspace]
+resolver = "3"
+members = ["crates/ec", "crates/core", "crates/app"]
+# The kernel driver needs panic=abort and its own linker flags, so it is built on its own.
+exclude = ["driver"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/dalyisaac/tpfanctrl-rs"
+
+[workspace.dependencies]
+tpfan-ec = { path = "crates/ec" }
+tpfan-core = { path = "crates/core" }
+
+[profile.release]
+lto = "thin"
+strip = true
+
+# gpui is very slow without optimisation, even for development.
+[profile.dev.package."*"]
+opt-level = 1

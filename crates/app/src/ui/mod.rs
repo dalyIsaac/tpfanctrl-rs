@@ -1,0 +1,849 @@
+//! The main window.
+
+mod chart;
+mod theme;
+
+use std::cell::Cell;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::mpsc::Sender;
+
+use futures_channel::mpsc::UnboundedReceiver;
+use futures_util::StreamExt;
+use gpui::{
+    AnyElement, App, Bounds, Context, Div, ElementId, FontWeight, MouseMoveEvent, Pixels, QuitMode,
+    ScrollHandle, SharedString, Stateful, TitlebarOptions, Window, WindowBounds, WindowOptions,
+    div, prelude::*, px, relative, size,
+};
+use tpfan_core::smart::{self, FULL_SPEED};
+use tpfan_core::{Command, Mode, SensorReading, tray};
+
+use crate::controller::{Msg, Update};
+use crate::platform;
+use chart::History;
+use theme::Theme;
+
+const LOG_LINES: usize = 200;
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub enum UiEvent {
+    Update(Update),
+    ToggleWindow,
+    ShowWindow,
+    /// The controller has handed the fan back and ended.
+    Exited,
+}
+
+pub struct Options {
+    pub start_hidden: bool,
+    pub stay_on_top: bool,
+    pub config_path: PathBuf,
+}
+
+/// Runs the UI until the program should end.
+pub fn run(options: Options, controller: Sender<Msg>, mut events: UnboundedReceiver<UiEvent>) {
+    let app = gpui_platform::application().with_quit_mode(QuitMode::Explicit);
+    app.run(move |cx: &mut App| {
+        let bounds = Bounds::centered(None, size(px(860.0), px(700.0)), cx);
+        let window_options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_min_size: Some(size(px(720.0), px(560.0))),
+            titlebar: Some(TitlebarOptions {
+                title: Some("tpfanctrl".into()),
+                ..Default::default()
+            }),
+            show: !options.start_hidden,
+            focus: !options.start_hidden,
+            app_id: Some("tpfanctrl".into()),
+            ..Default::default()
+        };
+        let stay_on_top = options.stay_on_top;
+        let window = cx.open_window(window_options, move |window, cx| {
+            platform::prepare_window(window, stay_on_top);
+            let to_controller = controller.clone();
+            window.on_window_should_close(cx, move |window, _| {
+                if platform::HAS_TRAY {
+                    platform::hide_window(window);
+                } else {
+                    let _ = to_controller.send(Msg::Shutdown(None));
+                }
+                false
+            });
+            cx.new(|cx| MainView::new(controller, options.config_path, window, cx))
+        });
+
+        cx.spawn(async move |cx| {
+            let window = match window.await {
+                Ok(window) => window,
+                Err(error) => {
+                    platform::message(&format!("Cannot open the window: {error}"));
+                    return cx.update(|cx| cx.quit());
+                }
+            };
+            while let Some(event) = events.next().await {
+                let handled = match event {
+                    UiEvent::Exited => break,
+                    UiEvent::Update(update) => {
+                        window.update(cx, |view, _, cx| view.update(update, cx))
+                    }
+                    UiEvent::ShowWindow => {
+                        window.update(cx, |_, window, _| platform::show_window(window))
+                    }
+                    UiEvent::ToggleWindow => window.update(cx, |_, window, _| {
+                        if platform::is_window_visible(window) {
+                            platform::hide_window(window);
+                        } else {
+                            platform::show_window(window);
+                        }
+                    }),
+                };
+                if handled.is_err() {
+                    break; // the window is gone
+                }
+            }
+            cx.update(|cx| cx.quit());
+        })
+        .detach();
+    });
+}
+
+struct MainView {
+    controller: Sender<Msg>,
+    config_path: PathBuf,
+    current: Option<Update>,
+    history: History,
+    log: Vec<SharedString>,
+    log_scroll: ScrollHandle,
+    /// Horizontal mouse position over the history chart, as a fraction.
+    hover: Option<f32>,
+    plot: Rc<Cell<Bounds<Pixels>>>,
+}
+
+impl MainView {
+    fn new(
+        controller: Sender<Msg>,
+        config_path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        cx.observe_window_appearance(window, |_, _, cx| cx.notify())
+            .detach();
+        Self {
+            controller,
+            config_path,
+            current: None,
+            history: History::default(),
+            log: vec![],
+            log_scroll: ScrollHandle::new(),
+            hover: None,
+            plot: Rc::default(),
+        }
+    }
+
+    fn update(&mut self, mut update: Update, cx: &mut Context<Self>) {
+        if let (Some(temp), 0) = (update.snapshot.max_temp, update.snapshot.read_errors) {
+            self.history.push(temp);
+        }
+        if !update.log.is_empty() {
+            self.log
+                .extend(update.log.drain(..).map(SharedString::from));
+            let excess = self.log.len().saturating_sub(LOG_LINES);
+            self.log.drain(..excess);
+            self.log_scroll.scroll_to_bottom();
+        }
+        self.current = Some(update);
+        cx.notify();
+    }
+
+    fn send(&self, message: Msg) {
+        let _ = self.controller.send(message);
+    }
+
+    fn header(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let status = match &self.current {
+            Some(u) if u.disconnected => "Not connected".to_string(),
+            Some(u) => tray::mode_summary(&u.snapshot, &u.config),
+            None => "Starting".to_string(),
+        };
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .text_xl()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("tpfanctrl"),
+            )
+            .child(div().flex_1().text_color(theme.muted).child(status))
+            .child(
+                button("edit", "Edit configuration", theme)
+                    .on_click(cx.listener(|this, _, _, _| platform::open_file(&this.config_path))),
+            )
+            .child(
+                button("reload", "Reload", theme)
+                    .on_click(cx.listener(|this, _, _, _| this.send(Msg::ReloadConfig))),
+            )
+            .child(
+                button("exit", "Exit", theme)
+                    .on_click(cx.listener(|this, _, _, _| this.send(Msg::Shutdown(None)))),
+            )
+    }
+
+    fn fault_banner(&self, theme: Theme, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let update = self.current.as_ref()?;
+        let fault = update.snapshot.fault.clone()?;
+        let retry = update.disconnected.then(|| {
+            button("retry", "Try again", theme)
+                .on_click(cx.listener(|this, _, _, _| this.send(Msg::Retry)))
+        });
+        Some(
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .p_3()
+                .rounded_lg()
+                .bg(theme.critical.opacity(0.12))
+                .border_1()
+                .border_color(theme.critical)
+                .child(
+                    div()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(theme.critical)
+                        .child("!"),
+                )
+                .child(div().flex_1().min_w_0().child(fault))
+                .children(retry),
+        )
+    }
+
+    fn temperature_card(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let current = self.current.as_ref();
+        let unit = current.map(|u| u.snapshot.unit).unwrap_or_default();
+        let max = current.and_then(|u| u.snapshot.max_temp);
+        let dot = match (current, max) {
+            (Some(u), Some(temp)) => theme.temperature(temp, u.config.icon_levels),
+            _ => theme.muted,
+        };
+        let sensor = current.map_or("", |u| u.snapshot.max_sensor_name());
+        let hottest = if sensor.is_empty() {
+            "No reading yet".to_string()
+        } else {
+            format!("Hottest: {sensor}")
+        };
+
+        let cycle = current.map_or(5, |u| u.config.cycle_secs) as usize;
+        let hovered = self.hover.and_then(|x| self.history.at(x));
+        let caption = match hovered {
+            Some((0, temp)) => format!("{} now", unit.format(temp)),
+            Some((ago, temp)) => format!("{}, {} ago", unit.format(temp), duration(ago * cycle)),
+            None => format!("Last {}", duration(chart::HISTORY * cycle)),
+        };
+
+        let (low, high) = self.history.range();
+        let plot = self.plot.clone();
+        let history = chart::history_chart(&self.history, self.hover, theme, move |bounds| {
+            plot.set(bounds)
+        });
+
+        card(theme)
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .gap_5()
+            .child(
+                div()
+                    .w(px(130.0))
+                    .flex_none()
+                    .flex()
+                    .flex_col()
+                    .justify_center()
+                    .child(
+                        div()
+                            .text_size(px(52.0))
+                            .line_height(px(58.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(max.map_or("–".to_string(), |t| {
+                                format!("{}°", unit.from_celsius(t))
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .text_color(theme.muted)
+                            .child(div().size(px(8.0)).rounded_full().bg(dot))
+                            .child(hottest),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(caption_text(theme, caption))
+                    .child(
+                        div()
+                            .flex_1()
+                            .flex()
+                            .gap_2()
+                            .child(
+                                axis(theme)
+                                    .child(unit.from_celsius(high).to_string())
+                                    .child(unit.from_celsius(low).to_string()),
+                            )
+                            .child(
+                                div()
+                                    .id("history")
+                                    .flex_1()
+                                    .min_w_0()
+                                    .on_mouse_move(cx.listener(
+                                        |this, event: &MouseMoveEvent, _, cx| {
+                                            let plot = this.plot.get();
+                                            if plot.size.width > px(0.0) {
+                                                let x = event.position.x - plot.left();
+                                                this.hover = Some(x / plot.size.width);
+                                                cx.notify();
+                                            }
+                                        },
+                                    ))
+                                    .on_hover(cx.listener(|this, inside: &bool, _, cx| {
+                                        if !inside {
+                                            this.hover = None;
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child(history),
+                            ),
+                    ),
+            )
+    }
+
+    fn fan_card(&self, theme: Theme) -> impl IntoElement {
+        let snapshot = self.current.as_ref().map(|u| &u.snapshot);
+        let ready = snapshot.is_some_and(|s| s.ready);
+        let rpm = snapshot.map_or([0, 0], |s| s.rpm);
+        let level = match snapshot {
+            Some(s) if s.ready => smart::describe_level(s.fan_ctrl),
+            _ => "–".into(),
+        };
+        let speed = |name: &'static str, rpm: u16| {
+            div()
+                .flex()
+                .items_baseline()
+                .gap_2()
+                .child(div().w(px(44.0)).text_color(theme.muted).child(name))
+                .child(
+                    div()
+                        .text_2xl()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(if ready { rpm.to_string() } else { "–".into() }),
+                )
+                .child(div().text_color(theme.muted).child("RPM"))
+        };
+        card(theme)
+            .w(px(210.0))
+            .flex_none()
+            .flex()
+            .flex_col()
+            .justify_between()
+            .child(caption_text(theme, "Fan"))
+            .child(speed("Fan 1", rpm[0]))
+            // A second fan that never turns is a second fan that does not exist.
+            .when(rpm[1] > 0, |card| card.child(speed("Fan 2", rpm[1])))
+            .child(div().text_color(theme.muted).child(level))
+    }
+
+    fn mode_controls(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let snapshot = self.current.as_ref().map(|u| &u.snapshot);
+        let enabled = snapshot.is_some_and(|s| !s.read_only);
+        let mode = snapshot.map(|s| s.mode);
+        let profile = snapshot.map_or(0, |s| s.profile);
+        let manual_level = snapshot.map_or(0, |s| s.manual_level);
+        let profiles = self.current.iter().flat_map(|u| &u.config.profiles);
+
+        let mut modes = vec![(
+            "BIOS".into(),
+            Command::SetMode(Mode::Bios),
+            mode == Some(Mode::Bios),
+        )];
+        modes.extend(profiles.enumerate().map(|(i, p)| {
+            let selected = mode == Some(Mode::Smart) && profile == i;
+            (p.name.clone().into(), Command::SetProfile(i), selected)
+        }));
+        let manual = mode == Some(Mode::Manual);
+        modes.push(("Manual".into(), Command::SetManual(manual_level), manual));
+
+        let levels = (0..=7).chain([FULL_SPEED]).map(|level| {
+            let label: SharedString = match level {
+                0 => "Off".into(),
+                FULL_SPEED => "Full".into(),
+                level => level.to_string().into(),
+            };
+            (label, Command::SetManual(level), manual_level == level)
+        });
+        let hint = match mode {
+            Some(Mode::Bios) => "The firmware controls the fan.",
+            Some(Mode::Smart) => "The fan follows the curve below.",
+            Some(Mode::Manual) => "The fan stays at this level until it gets too hot.",
+            None => "",
+        };
+
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_3()
+            .child(self.segments("mode", modes, enabled, theme, cx))
+            .when(manual, |row| {
+                row.child(self.segments("level", levels, enabled, theme, cx))
+            })
+            .child(div().text_color(theme.muted).child(hint))
+    }
+
+    fn segments(
+        &self,
+        id: &'static str,
+        items: impl IntoIterator<Item = (SharedString, Command, bool)>,
+        enabled: bool,
+        theme: Theme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let items = items
+            .into_iter()
+            .enumerate()
+            .map(|(i, (label, command, selected))| {
+                div()
+                    .id((id, i))
+                    .debug_selector({
+                        let label = label.clone();
+                        move || format!("{id}-{label}")
+                    })
+                    .px_3()
+                    .py_1()
+                    .rounded_md()
+                    .child(label)
+                    .map(|item| match (selected, enabled) {
+                        (true, true) => item
+                            .bg(theme.accent)
+                            .text_color(theme.on_accent)
+                            .font_weight(FontWeight::MEDIUM),
+                        (false, true) => item.cursor_pointer().hover(|s| s.bg(theme.hover)),
+                        (_, false) => item.text_color(theme.muted).opacity(0.6),
+                    })
+                    .when(enabled, |item| {
+                        item.on_click(cx.listener(move |this, _, _, _| {
+                            this.send(Msg::Command(command.clone()));
+                        }))
+                    })
+            })
+            .collect::<Vec<_>>();
+        div()
+            .flex()
+            .gap_1()
+            .p_1()
+            .rounded_lg()
+            .bg(theme.card)
+            .border_1()
+            .border_color(theme.border)
+            .children(items)
+    }
+
+    fn sensors_card(&self, theme: Theme) -> impl IntoElement {
+        let rows: Vec<AnyElement> = match &self.current {
+            Some(update) => update
+                .snapshot
+                .sensors
+                .iter()
+                .filter(|s| s.temp.is_some() || update.config.show_all_sensors)
+                .map(|s| sensor_row(s, update, theme).into_any_element())
+                .collect(),
+            None => vec![],
+        };
+        card(theme)
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(caption_text(theme, "Sensors"))
+            .child(
+                div()
+                    .id("sensors")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .children(rows),
+            )
+    }
+
+    fn curve_card(&self, theme: Theme) -> impl IntoElement {
+        let current = self.current.as_ref();
+        let profile = current.and_then(|u| u.config.profiles.get(u.snapshot.profile));
+        let unit = current.map(|u| u.snapshot.unit).unwrap_or_default();
+        let temp = current.and_then(|u| u.snapshot.max_temp);
+        let name = profile.map_or("", |p| &p.name);
+        let content = profile.map(|profile| {
+            let (low, high) = chart::curve_range(&profile.levels);
+            let top = profile
+                .levels
+                .iter()
+                .map(|l| l.temp)
+                .next_back()
+                .unwrap_or(high);
+            let x = chart::curve_x(&profile.levels, top);
+            div()
+                .flex_1()
+                .flex()
+                .gap_2()
+                .child(
+                    axis(theme)
+                        .pb_5()
+                        .child("BIOS")
+                        .child("6")
+                        .child("3")
+                        .child("Off"),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .child(div().flex_1().child(chart::curve_chart(
+                            &profile.levels,
+                            temp,
+                            theme,
+                        )))
+                        .child(
+                            div()
+                                .relative()
+                                .h(px(20.0))
+                                .text_xs()
+                                .text_color(theme.muted)
+                                .child(div().absolute().left_0().bottom_0().child(unit.format(low)))
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .left(relative(x))
+                                        .ml(px(-14.0))
+                                        .bottom_0()
+                                        .child(unit.format(top)),
+                                ),
+                        ),
+                )
+        });
+        let caption = match temp {
+            Some(temp) => format!("Curve: {name} (dashed: now, {})", unit.format(temp)),
+            None => format!("Curve: {name}"),
+        };
+        card(theme)
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(caption_text(theme, caption))
+            .children(content)
+    }
+
+    fn log_card(&self, theme: Theme) -> impl IntoElement {
+        card(theme)
+            .h(px(130.0))
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(caption_text(theme, "Log"))
+            .child(
+                div()
+                    .id("log")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.log_scroll)
+                    .text_xs()
+                    .children(self.log.iter().cloned().map(|line| div().child(line))),
+            )
+    }
+}
+
+impl Render for MainView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::new(window.appearance());
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_4()
+            .bg(theme.background)
+            .text_color(theme.text)
+            .text_sm()
+            .when(cfg!(windows), |view| view.font_family("Segoe UI"))
+            .child(self.header(theme, cx))
+            .children(self.fault_banner(theme, cx))
+            .child(
+                div()
+                    .h(px(170.0))
+                    .flex_none()
+                    .flex()
+                    .gap_3()
+                    .child(self.temperature_card(theme, cx))
+                    .child(self.fan_card(theme)),
+            )
+            .child(self.mode_controls(theme, cx))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .gap_3()
+                    .child(self.sensors_card(theme))
+                    .child(self.curve_card(theme)),
+            )
+            .child(self.log_card(theme))
+    }
+}
+
+fn card(theme: Theme) -> Div {
+    div()
+        .p_4()
+        .rounded_xl()
+        .bg(theme.card)
+        .border_1()
+        .border_color(theme.border)
+}
+
+fn caption_text(theme: Theme, text: impl Into<SharedString>) -> Div {
+    div()
+        .flex_none()
+        .truncate()
+        .text_xs()
+        .text_color(theme.muted)
+        .child(text.into())
+}
+
+/// A column of labels next to a chart, spread from top to bottom.
+fn axis(theme: Theme) -> Div {
+    div()
+        .flex_none()
+        .flex()
+        .flex_col()
+        .justify_between()
+        .items_end()
+        .text_xs()
+        .line_height(px(12.0))
+        .text_color(theme.muted)
+}
+
+fn button(id: impl Into<ElementId>, label: &'static str, theme: Theme) -> Stateful<Div> {
+    div()
+        .id(id)
+        .debug_selector(move || label.into())
+        .flex_none()
+        .px_3()
+        .py_1()
+        .rounded_md()
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.card)
+        .cursor_pointer()
+        .hover(|s| s.bg(theme.hover))
+        .child(label)
+}
+
+fn sensor_row(sensor: &SensorReading, update: &Update, theme: Theme) -> impl IntoElement {
+    let unit = update.snapshot.unit;
+    // 20-100 °C covers everything a laptop does.
+    let fraction = sensor
+        .temp
+        .map_or(0.0, |t| ((t - 20) as f32 / 80.0).clamp(0.02, 1.0));
+    let color = match sensor.temp {
+        Some(temp) if !sensor.ignored => theme.temperature(temp, update.config.icon_levels),
+        _ => theme.muted,
+    };
+    let value = sensor.temp.map_or("n/a".into(), |t| unit.format(t));
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap_3()
+        .child(div().w(px(32.0)).flex_none().child(sensor.name.clone()))
+        .child(
+            div()
+                .flex_1()
+                .h(px(6.0))
+                .rounded_full()
+                .bg(theme.track)
+                .child(
+                    div()
+                        .h_full()
+                        .w(relative(fraction))
+                        .rounded_full()
+                        .bg(color),
+                ),
+        )
+        .child(
+            div()
+                .w(px(56.0))
+                .flex_none()
+                .text_right()
+                .when(sensor.ignored, |d| d.text_color(theme.muted))
+                .child(value),
+        )
+}
+
+fn duration(seconds: usize) -> String {
+    match (seconds / 60, seconds % 60) {
+        (0, s) => format!("{s} s"),
+        (m, 0) => format!("{m} min"),
+        (m, s) => format!("{m} min {s} s"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{Modifiers, TestAppContext, VisualTestContext, WindowHandle};
+    use std::sync::Arc;
+    use std::sync::mpsc::{Receiver, channel};
+    use tpfan_core::sim::SimEc;
+    use tpfan_core::{Config, Engine, Snapshot};
+
+    fn update_with(config: &str) -> Update {
+        let (config, _) = Config::parse(config);
+        let mut engine = Engine::new(SimEc::default(), config.clone());
+        engine.tick();
+        Update {
+            snapshot: engine.snapshot().clone(),
+            config: Arc::new(config),
+            log: engine.take_log(),
+            disconnected: false,
+        }
+    }
+
+    fn open(
+        cx: &mut TestAppContext,
+        update: Update,
+    ) -> (WindowHandle<MainView>, Receiver<Msg>, VisualTestContext) {
+        let (send, receive) = channel();
+        let window =
+            cx.add_window(|window, cx| MainView::new(send, PathBuf::from("test.ini"), window, cx));
+        window
+            .update(cx, |view, _, cx| view.update(update, cx))
+            .unwrap();
+        let mut visual = VisualTestContext::from_window(window.into(), cx);
+        visual.simulate_resize(size(px(860.0), px(700.0)));
+        visual.run_until_parked();
+        (window, receive, visual)
+    }
+
+    fn click(cx: &mut VisualTestContext, selector: &'static str) {
+        let bounds = cx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("{selector} is not shown"));
+        cx.simulate_click(bounds.center(), Modifiers::default());
+    }
+
+    fn command(messages: &Receiver<Msg>) -> Option<Command> {
+        match messages.try_recv() {
+            Ok(Msg::Command(command)) => Some(command),
+            _ => None,
+        }
+    }
+
+    #[gpui::test]
+    fn mode_buttons_send_commands(cx: &mut TestAppContext) {
+        let update =
+            update_with("Level=50 0\nMenuLabelSM1=Quiet/\nLevel2=40 1\nMenuLabelSM2=Cool/");
+        let (_, messages, mut cx) = open(cx, update);
+        click(&mut cx, "mode-BIOS");
+        assert_eq!(command(&messages), Some(Command::SetMode(Mode::Bios)));
+        click(&mut cx, "mode-Quiet");
+        assert_eq!(command(&messages), Some(Command::SetProfile(0)));
+        click(&mut cx, "mode-Cool");
+        assert_eq!(command(&messages), Some(Command::SetProfile(1)));
+        click(&mut cx, "mode-Manual");
+        assert_eq!(command(&messages), Some(Command::SetManual(7)));
+    }
+
+    #[gpui::test]
+    fn levels_are_offered_in_manual_mode_only(cx: &mut TestAppContext) {
+        let (window, messages, mut visual) = open(cx, update_with("Active=2"));
+        assert!(visual.debug_bounds("level-3").is_none());
+        window
+            .update(cx, |view, _, cx| view.update(update_with("Active=3"), cx))
+            .unwrap();
+        visual.run_until_parked();
+        click(&mut visual, "level-3");
+        assert_eq!(command(&messages), Some(Command::SetManual(3)));
+        click(&mut visual, "level-Full");
+        assert_eq!(command(&messages), Some(Command::SetManual(64)));
+    }
+
+    #[gpui::test]
+    fn monitoring_only_disables_the_controls(cx: &mut TestAppContext) {
+        let (_, messages, mut cx) = open(cx, update_with("Active=0"));
+        click(&mut cx, "mode-Manual");
+        assert!(messages.try_recv().is_err());
+    }
+
+    #[gpui::test]
+    fn a_missing_driver_can_be_retried(cx: &mut TestAppContext) {
+        let update = Update {
+            snapshot: Snapshot {
+                fault: Some("no driver".into()),
+                read_only: true,
+                ..Snapshot::default()
+            },
+            config: Arc::default(),
+            log: vec![],
+            disconnected: true,
+        };
+        let (_, messages, mut cx) = open(cx, update);
+        click(&mut cx, "Try again");
+        assert!(matches!(messages.try_recv(), Ok(Msg::Retry)));
+    }
+
+    #[gpui::test]
+    fn header_buttons(cx: &mut TestAppContext) {
+        let (_, messages, mut cx) = open(cx, update_with(""));
+        assert!(cx.debug_bounds("Try again").is_none());
+        click(&mut cx, "Reload");
+        assert!(matches!(messages.try_recv(), Ok(Msg::ReloadConfig)));
+        click(&mut cx, "Exit");
+        assert!(matches!(messages.try_recv(), Ok(Msg::Shutdown(None))));
+    }
+
+    #[gpui::test]
+    fn log_and_history_are_bounded(cx: &mut TestAppContext) {
+        let (window, _messages, _) = open(cx, update_with(""));
+        window
+            .update(cx, |view, _, cx| {
+                for i in 0..LOG_LINES + 50 {
+                    let mut update = update_with("");
+                    update.log = vec![format!("line {i}")];
+                    view.update(update, cx);
+                }
+                assert_eq!(view.log.len(), LOG_LINES);
+                assert_eq!(view.log.last().unwrap().as_ref(), "line 249");
+                assert_eq!(view.history.len(), chart::HISTORY);
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn durations() {
+        assert_eq!(duration(45), "45 s");
+        assert_eq!(duration(600), "10 min");
+        assert_eq!(duration(75), "1 min 15 s");
+    }
+}

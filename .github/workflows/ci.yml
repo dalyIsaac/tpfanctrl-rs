@@ -1,0 +1,102 @@
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  core:
+    name: Format, core tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - run: cargo fmt --all --check
+      - run: cargo fmt --check
+        working-directory: driver
+      - run: cargo clippy -p tpfan-ec -p tpfan-core --all-targets --locked
+      - run: cargo test -p tpfan-ec -p tpfan-core --locked
+
+  windows:
+    name: Windows build and tests
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            driver
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked
+      - name: Test
+        run: cargo test --workspace --locked
+      - name: Build app
+        run: cargo build --release --locked
+
+      - name: Build driver
+        working-directory: driver
+        run: |
+          cargo clippy --release --locked
+          cargo build --release --locked
+      - name: Check driver structures against the WDK
+        shell: cmd
+        run: scripts\check-layout.cmd
+
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory dist | Out-Null
+          Copy-Item target/release/tpfanctrl.exe, TPFanControl.ini, scripts/sign-driver.ps1, README.md, LICENSE dist
+          Copy-Item driver/target/x86_64-pc-windows-msvc/release/tpfan_ec.exe dist/tpfan_ec.sys
+
+      - name: Check driver image, before and after signing
+        shell: pwsh
+        run: |
+          python scripts/check-driver.py dist/tpfan_ec.sys
+          if ($LASTEXITCODE) { exit 1 }
+          Copy-Item dist/tpfan_ec.sys signed.sys
+          scripts/sign-driver.ps1 -Driver signed.sys
+          python scripts/check-driver.py signed.sys
+          if ($LASTEXITCODE) { exit 1 }
+
+      - name: Run the app
+        shell: pwsh
+        run: scripts/smoke-test.ps1 -Exe dist/tpfanctrl.exe -Screenshot screenshot.png
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: screenshot
+          path: screenshot.png
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tpfanctrl
+          path: dist
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [core, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: tpfanctrl
+          path: tpfanctrl
+      - run: |
+          zip -r "tpfanctrl-$GITHUB_REF_NAME.zip" tpfanctrl
+          gh release create "$GITHUB_REF_NAME" "tpfanctrl-$GITHUB_REF_NAME.zip" \
+            --repo "$GITHUB_REPOSITORY" --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}

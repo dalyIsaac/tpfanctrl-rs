@@ -1,0 +1,445 @@
+//! The thread that owns the EC. EC access takes tens to hundreds of milliseconds, so neither the
+//! UI nor the tray may do it themselves; both only send messages here.
+
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender};
+use std::time::{Duration, Instant};
+
+use tpfan_core::config::Config;
+use tpfan_core::{Command, Ec, Engine, Snapshot, csv};
+
+use crate::platform;
+
+pub type BoxedEc = Box<dyn Ec + Send>;
+
+const DEFAULT_CONFIG: &str = include_str!("../../../TPFanControl.ini");
+
+/// How often to look for the EC driver again after it could not be opened.
+const RETRY_INTERVAL: Duration = Duration::from_secs(30);
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub enum Msg {
+    Command(Command),
+    /// Like `Command`, but reports when the fan has been set.
+    Sync(Command, SyncSender<()>),
+    ReloadConfig,
+    /// Try to open the EC again.
+    Retry,
+    /// Hand the fan back to the firmware and end the thread.
+    Shutdown(Option<SyncSender<()>>),
+}
+
+#[derive(Clone, Debug)]
+pub struct Update {
+    pub snapshot: Snapshot,
+    pub config: Arc<Config>,
+    pub log: Vec<String>,
+    /// The EC could not be opened.
+    pub disconnected: bool,
+}
+
+pub fn load_config(path: &Path) -> (Config, Vec<String>) {
+    let text = match fs::read(path) {
+        Ok(bytes) => decode(bytes),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // Leave a commented file for the user to edit.
+            let note = match fs::write(path, DEFAULT_CONFIG) {
+                Ok(()) => format!("Created {}", path.display()),
+                Err(e) => format!("Using defaults; cannot create {}: {e}", path.display()),
+            };
+            return (Config::parse(DEFAULT_CONFIG).0, vec![note]);
+        }
+        Err(e) => {
+            let note = format!("Using defaults; cannot read {}: {e}", path.display());
+            return (Config::parse(DEFAULT_CONFIG).0, vec![note]);
+        }
+    };
+    Config::parse(&text)
+}
+
+/// Existing files are often in a legacy code page. Only labels can contain non-ASCII characters
+/// that matter, and Latin-1 covers most of those.
+fn decode(bytes: Vec<u8>) -> String {
+    String::from_utf8(bytes)
+        .unwrap_or_else(|e| e.into_bytes().into_iter().map(char::from).collect())
+}
+
+pub struct Controller<O, P> {
+    pub config_path: PathBuf,
+    /// Where log files go.
+    pub log_dir: PathBuf,
+    pub config: Config,
+    /// Messages from before the controller started.
+    pub log: Vec<String>,
+    /// How long to leave the EC alone at first (`SecStartDelay`).
+    pub start_delay: Duration,
+    pub open_ec: O,
+    pub publish: P,
+}
+
+impl<O, P> Controller<O, P>
+where
+    O: FnMut() -> Result<BoxedEc, String>,
+    P: FnMut(Update),
+{
+    /// Runs until [`Msg::Shutdown`] arrives or all senders are gone.
+    pub fn run(mut self, messages: Receiver<Msg>) {
+        if !self.start_delay.is_zero() {
+            self.log
+                .push(format!("Waiting {} s", self.start_delay.as_secs()));
+        }
+        let start = Instant::now() + self.start_delay;
+        while let Some(left) = start.checked_duration_since(Instant::now()) {
+            match messages.recv_timeout(left) {
+                Ok(Msg::Shutdown(ack)) => {
+                    if let Some(ack) = ack {
+                        let _ = ack.try_send(());
+                    }
+                    return;
+                }
+                Err(RecvTimeoutError::Disconnected) => return,
+                _ => {}
+            }
+        }
+
+        self.start_csv();
+        let mut engine: Option<Engine<BoxedEc>> = None;
+        let mut acks: Vec<SyncSender<()>> = vec![];
+
+        let shutdown_ack = 'main: loop {
+            if engine.is_none() {
+                match (self.open_ec)() {
+                    Ok(ec) => engine = Some(Engine::new(ec, self.config.clone())),
+                    Err(error) => {
+                        let snapshot = Snapshot {
+                            fault: Some(error.clone()),
+                            read_only: true,
+                            unit: self.config.unit,
+                            ..Snapshot::default()
+                        };
+                        self.log.push(error);
+                        self.emit(snapshot, true);
+                    }
+                }
+            }
+            let mut wait = RETRY_INTERVAL;
+            if let Some(engine) = &mut engine {
+                engine.tick();
+                self.log.extend(engine.take_log());
+                if let Some((frequency, duration)) = self.config.beep
+                    && engine.take_beep()
+                {
+                    platform::beep(frequency, duration);
+                }
+                let snapshot = engine.snapshot().clone();
+                self.write_csv(&snapshot);
+                self.emit(snapshot, false);
+                wait = Duration::from_secs(self.config.cycle_secs);
+            }
+            for ack in acks.drain(..) {
+                let _ = ack.try_send(());
+            }
+
+            // Wait for the next cycle, or for messages. Take all that are queued: a tick is slow.
+            let deadline = Instant::now() + wait;
+            let mut received = messages.recv_timeout(deadline.duration_since(Instant::now()));
+            loop {
+                match received {
+                    Ok(Msg::Shutdown(ack)) => break 'main ack,
+                    Err(RecvTimeoutError::Disconnected) => break 'main None,
+                    Err(RecvTimeoutError::Timeout) => break,
+                    Ok(Msg::Retry) => {}
+                    Ok(Msg::ReloadConfig) => {
+                        let (config, warnings) = load_config(&self.config_path);
+                        self.log.extend(warnings);
+                        self.config = config.clone();
+                        if let Some(engine) = &mut engine {
+                            engine.handle(Command::Reload(Box::new(config)));
+                        }
+                    }
+                    Ok(Msg::Command(command)) => {
+                        if let Some(engine) = &mut engine {
+                            engine.handle(command);
+                        }
+                    }
+                    Ok(Msg::Sync(command, ack)) => {
+                        if let Some(engine) = &mut engine {
+                            engine.handle(command);
+                        }
+                        acks.push(ack);
+                    }
+                }
+                received = messages.recv_timeout(Duration::ZERO);
+            }
+        };
+
+        if let Some(mut engine) = engine {
+            // If this fails, the driver tries again when its handle is closed.
+            engine.shut_down();
+            self.log.extend(engine.take_log());
+            let snapshot = engine.snapshot().clone();
+            self.emit(snapshot, false);
+        }
+        if let Some(ack) = shutdown_ack {
+            let _ = ack.try_send(());
+        }
+    }
+
+    fn emit(&mut self, snapshot: Snapshot, disconnected: bool) {
+        let time = platform::local_time();
+        let log: Vec<_> = self
+            .log
+            .drain(..)
+            .map(|line| format!("{time}  {line}"))
+            .collect();
+        if self.config.log_to_file {
+            append(&self.log_dir.join("TPFanControl.log"), &log);
+        }
+        (self.publish)(Update {
+            snapshot,
+            config: Arc::new(self.config.clone()),
+            log,
+            disconnected,
+        });
+    }
+
+    fn start_csv(&mut self) {
+        if self.config.log_to_csv {
+            let path = self.log_dir.join(csv::FILE_NAME);
+            let _ = fs::rename(&path, self.log_dir.join(csv::LAST_FILE_NAME));
+            append(&path, &[csv::header(&self.config)]);
+        }
+    }
+
+    fn write_csv(&self, snapshot: &Snapshot) {
+        if self.config.log_to_csv && snapshot.ready {
+            let time = platform::local_time();
+            let time = time.split(' ').next_back().unwrap_or_default();
+            append(
+                &self.log_dir.join(csv::FILE_NAME),
+                &[csv::row(time, snapshot)],
+            );
+        }
+    }
+}
+
+/// Logging is a convenience: failing to do it must not affect fan control.
+fn append(path: &Path, lines: &[String]) {
+    if lines.is_empty() {
+        return;
+    }
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
+        let _ = file.write_all((lines.join("\r\n") + "\r\n").as_bytes());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc::{Sender, channel, sync_channel};
+    use std::sync::{Mutex, atomic::AtomicUsize, atomic::Ordering};
+    use std::thread;
+    use tpfan_core::sim::SimEc;
+    use tpfan_core::{EcFailure, Mode};
+
+    const TIMEOUT: Duration = Duration::from_secs(10);
+
+    /// Shares the simulator with the test.
+    struct Shared(Arc<Mutex<SimEc>>);
+    impl Ec for Shared {
+        fn read(&mut self, register: u8) -> Result<u8, EcFailure> {
+            self.0.lock().unwrap().read(register)
+        }
+        fn write(&mut self, register: u8, value: u8) -> Result<(), EcFailure> {
+            self.0.lock().unwrap().write(register, value)
+        }
+        fn read_twr(&mut self) -> Result<[u8; 16], EcFailure> {
+            self.0.lock().unwrap().read_twr()
+        }
+        fn sleep_ms(&mut self, _: u64) {}
+    }
+
+    fn temp_dir() -> PathBuf {
+        static COUNT: AtomicUsize = AtomicUsize::new(0);
+        let n = COUNT.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("tpfanctrl-test-{}-{n}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    struct Fixture {
+        dir: PathBuf,
+        ec: Arc<Mutex<SimEc>>,
+        send: Sender<Msg>,
+        updates: Receiver<Update>,
+        thread: thread::JoinHandle<()>,
+    }
+
+    fn start(config: &str, mut failures: usize) -> Fixture {
+        let dir = temp_dir();
+        let config_path = dir.join("test.ini");
+        fs::write(&config_path, config).unwrap();
+        let ec = Arc::new(Mutex::new(SimEc::default()));
+        let (send, messages) = channel();
+        let (publish, updates) = channel();
+        let (shared, log_dir) = (ec.clone(), dir.clone());
+        let thread = thread::spawn(move || {
+            Controller {
+                config: load_config(&config_path).0,
+                config_path,
+                log_dir,
+                log: vec![],
+                start_delay: Duration::ZERO,
+                open_ec: move || {
+                    if failures > 0 {
+                        failures -= 1;
+                        return Err("no driver".into());
+                    }
+                    Ok(Box::new(Shared(shared.clone())) as BoxedEc)
+                },
+                publish: move |update| {
+                    let _ = publish.send(update);
+                },
+            }
+            .run(messages);
+        });
+        Fixture {
+            dir,
+            ec,
+            send,
+            updates,
+            thread,
+        }
+    }
+
+    impl Fixture {
+        fn next(&self) -> Update {
+            self.updates.recv_timeout(TIMEOUT).unwrap()
+        }
+
+        fn fan(&self) -> u8 {
+            self.ec.lock().unwrap().read(0x2F).unwrap()
+        }
+
+        fn stop(self) {
+            let (ack, done) = sync_channel(1);
+            self.send.send(Msg::Shutdown(Some(ack))).unwrap();
+            done.recv_timeout(TIMEOUT).unwrap();
+            assert_eq!(self.fan(), 0x80, "the fan must go back to the firmware");
+            self.thread.join().unwrap();
+            fs::remove_dir_all(self.dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn commands_take_effect_at_once_and_exit_restores_the_fan() {
+        // With this cycle time only the command itself can cause the second update.
+        let f = start("Cycle=60\nLevel=30 1\n", 0);
+        assert_eq!(f.next().snapshot.mode, Mode::Smart);
+        assert_eq!(f.fan(), 1);
+        f.send.send(Msg::Command(Command::SetManual(5))).unwrap();
+        assert_eq!(f.next().snapshot.fan_ctrl, 5);
+        f.stop();
+    }
+
+    #[test]
+    fn dropping_all_senders_also_restores_the_fan() {
+        let f = start("Cycle=60\nLevel=30 1\n", 0);
+        f.next();
+        drop(f.send);
+        f.thread.join().unwrap();
+        assert_eq!(f.ec.lock().unwrap().read(0x2F).unwrap(), 0x80);
+        fs::remove_dir_all(f.dir).unwrap();
+    }
+
+    #[test]
+    fn suspend_is_acknowledged_once_the_fan_is_handed_back() {
+        let f = start("Cycle=60\nLevel=30 1\n", 0);
+        f.next();
+        let (ack, done) = sync_channel(1);
+        let suspend = Command::Suspend { suspended: true };
+        f.send.send(Msg::Sync(suspend, ack)).unwrap();
+        done.recv_timeout(TIMEOUT).unwrap();
+        assert_eq!(f.fan(), 0x80);
+        f.stop();
+    }
+
+    #[test]
+    fn missing_driver_is_reported_and_can_be_retried() {
+        let f = start("Cycle=60\n", 1);
+        let update = f.next();
+        assert!(update.disconnected);
+        assert_eq!(update.snapshot.fault.as_deref(), Some("no driver"));
+        f.send.send(Msg::Retry).unwrap();
+        let update = f.next();
+        assert!(!update.disconnected);
+        assert!(update.snapshot.ready);
+        f.stop();
+    }
+
+    #[test]
+    fn reloads_the_file() {
+        let f = start("Cycle=60\nLevel=30 1\n", 0);
+        f.next();
+        fs::write(
+            f.dir.join("test.ini"),
+            "Cycle=60\nLevel=30 6\nLevel=95 99\n",
+        )
+        .unwrap();
+        f.send.send(Msg::ReloadConfig).unwrap();
+        let update = f.next();
+        assert_eq!(update.snapshot.fan_ctrl, 6);
+        assert!(
+            update.log.iter().any(|l| l.contains("Line 3")),
+            "{update:?}"
+        );
+        f.stop();
+    }
+
+    #[test]
+    fn can_exit_during_the_start_delay() {
+        let (send, messages) = channel();
+        send.send(Msg::Shutdown(None)).unwrap();
+        Controller {
+            config_path: PathBuf::new(),
+            log_dir: PathBuf::new(),
+            config: Config::default(),
+            log: vec![],
+            start_delay: Duration::from_secs(600),
+            open_ec: || panic!("too early"),
+            publish: |_| {},
+        }
+        .run(messages);
+    }
+
+    #[test]
+    fn writes_logs() {
+        let f = start("Cycle=60\nLog2csv=1\nLog2File=1\nLevel=30 1\n", 0);
+        f.next();
+        let csv = fs::read_to_string(f.dir.join(csv::FILE_NAME)).unwrap();
+        assert!(csv.starts_with("time;cpu;"));
+        assert_eq!(csv.lines().count(), 2);
+        let log = fs::read_to_string(f.dir.join("TPFanControl.log")).unwrap();
+        assert!(log.contains("fan set to Level 1"), "{log}");
+        f.stop();
+    }
+
+    #[test]
+    fn creates_a_missing_config() {
+        let dir = temp_dir();
+        let path = dir.join("new.ini");
+        let (config, notes) = load_config(&path);
+        assert_eq!(notes.len(), 1);
+        assert_eq!(load_config(&path), (config, vec![]));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn decodes_legacy_files() {
+        assert_eq!(decode(b"K\xFChl".to_vec()), "Kühl");
+        assert_eq!(decode("Kühl".into()), "Kühl");
+    }
+}
