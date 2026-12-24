@@ -834,16 +834,21 @@ mod tests {
 
     #[test]
     fn saves_only_what_was_changed() {
-        let new = edited(SHIPPED, 0, |d| d.set(1, 58, 2));
-        assert_eq!(new, SHIPPED.replace("Level=60 1", "Level=58 2"));
-        let new = edited(SHIPPED, 1, |d| {
-            d.remove(0);
-            d.add(75, 64);
-        });
-        let expected = SHIPPED
-            .replace("Level2=40 0\n", "")
-            .replace("Level2=70 7\n", "Level2=70 7\nLevel2=75 64\n");
-        assert_eq!(new, expected);
+        // The file in the repository has the line endings that Git gives it.
+        let unix = SHIPPED.replace("\r\n", "\n");
+        for end in ["\n", "\r\n"] {
+            let shipped = &unix.replace('\n', end);
+            let new = edited(shipped, 0, |d| d.set(1, 58, 2));
+            assert_eq!(new, shipped.replace("Level=60 1", "Level=58 2"));
+            let new = edited(shipped, 1, |d| {
+                d.remove(0);
+                d.add(75, 64);
+            });
+            let expected = shipped
+                .replace(&format!("Level2=40 0{end}"), "")
+                .replace("Level2=70 7", &format!("Level2=70 7{end}Level2=75 64"));
+            assert_eq!(new, expected);
+        }
     }
 
     #[test]
