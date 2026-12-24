@@ -740,7 +740,7 @@ mod tests {
         window
             .update(cx, |view, _, cx| view.update(update, cx))
             .unwrap();
-        let mut visual = VisualTestContext::from_window(window.into(), cx);
+        let visual = VisualTestContext::from_window(window.into(), cx);
         visual.simulate_resize(size(px(860.0), px(700.0)));
         visual.run_until_parked();
         (window, receive, visual)

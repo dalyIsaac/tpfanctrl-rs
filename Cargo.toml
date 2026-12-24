@@ -17,7 +17,3 @@ tpfan-core = { path = "crates/core" }
 [profile.release]
 lto = "thin"
 strip = true
-
-# gpui is very slow without optimisation, even for development.
-[profile.dev.package."*"]
-opt-level = 1

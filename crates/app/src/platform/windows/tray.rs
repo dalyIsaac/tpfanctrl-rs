@@ -295,10 +295,11 @@ impl State {
         }
 
         let old_fault = previous.and_then(|(snapshot, _)| snapshot.fault);
-        if config.balloons && snapshot.fault != old_fault {
-            if let Some(fault) = &snapshot.fault {
-                self.notify(NIM_MODIFY, hwnd, Some(fault));
-            }
+        if config.balloons
+            && snapshot.fault != old_fault
+            && let Some(fault) = &snapshot.fault
+        {
+            self.notify(NIM_MODIFY, hwnd, Some(fault));
         }
     }
 
@@ -489,14 +490,16 @@ fn text_coverage(text: &str, size: i32) -> Vec<u8> {
     // long as `bitmap` exists.
     unsafe {
         let dc = CreateCompatibleDC(null_mut());
-        let mut info = BITMAPINFO::default();
-        info.bmiHeader = BITMAPINFOHEADER {
-            biSize: size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: size,
-            biHeight: -size, // top-down
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB,
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: size,
+                biHeight: -size, // top-down
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                ..Default::default()
+            },
             ..Default::default()
         };
         let mut bits = null_mut();

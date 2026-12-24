@@ -25,8 +25,20 @@ jobs:
       - run: cargo clippy -p tpfan-ec -p tpfan-core --all-targets --locked
       - run: cargo test -p tpfan-ec -p tpfan-core --locked
 
-  windows:
-    name: Windows build and tests
+  test:
+    name: Windows tests
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked
+      - name: Test
+        run: cargo test --workspace --locked
+
+  package:
+    name: Windows package
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
@@ -36,13 +48,6 @@ jobs:
             .
             driver
 
-      - name: Clippy
-        run: cargo clippy --workspace --all-targets --locked
-      - name: Test
-        run: cargo test --workspace --locked
-      - name: Build app
-        run: cargo build --release --locked
-
       - name: Build driver
         working-directory: driver
         run: |
@@ -51,6 +56,9 @@ jobs:
       - name: Check driver structures against the WDK
         shell: cmd
         run: scripts\check-layout.cmd
+
+      - name: Build app
+        run: cargo build --release --locked
 
       - name: Package
         shell: pwsh
@@ -85,7 +93,7 @@ jobs:
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [core, windows]
+    needs: [core, test, package]
     runs-on: ubuntu-latest
     permissions:
       contents: write
