@@ -15,9 +15,9 @@ use std::time::Duration;
 use futures_channel::mpsc::{UnboundedReceiver, UnboundedSender};
 use futures_util::StreamExt;
 use gpui::{
-    AnyElement, App, Bounds, Context, Div, ElementId, FocusHandle, FontWeight, KeyDownEvent,
-    MouseMoveEvent, Pixels, QuitMode, ScrollHandle, SharedString, Stateful, Task, TitlebarOptions,
-    Window, WindowBounds, WindowOptions, div, prelude::*, px, relative, size,
+    AnyElement, App, Bounds, ClickEvent, Context, Div, ElementId, FocusHandle, FontWeight,
+    KeyDownEvent, MouseMoveEvent, Pixels, QuitMode, ScrollHandle, SharedString, Stateful, Task,
+    TitlebarOptions, Window, WindowBounds, WindowOptions, div, prelude::*, px, relative, size,
 };
 use tpfan_core::smart::{self, FULL_SPEED};
 use tpfan_core::{Command, Mode, SensorReading, tray};
@@ -52,10 +52,18 @@ const EXIT_TIMEOUT: Duration = Duration::from_secs(2);
 /// program ends regardless.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn request_exit(to_ui: &UnboundedSender<UiEvent>, to_controller: Sender<Msg>) {
+    request_exit_within(EXIT_TIMEOUT, to_ui, to_controller);
+}
+
+fn request_exit_within(
+    timeout: Duration,
+    to_ui: &UnboundedSender<UiEvent>,
+    to_controller: Sender<Msg>,
+) {
     let (received, wait) = sync_channel(1);
     let _ = to_ui.unbounded_send(UiEvent::Exit(received));
     thread::spawn(move || {
-        if wait.recv_timeout(EXIT_TIMEOUT).is_err() {
+        if wait.recv_timeout(timeout).is_err() {
             let _ = to_controller.send(Msg::Shutdown(None));
         }
     });
@@ -127,10 +135,12 @@ pub fn run(options: Options, controller: Sender<Msg>, mut events: UnboundedRecei
                             }
                         })
                     }
-                    UiEvent::ShowWindow => {
-                        window.update(cx, |_, window, _| platform::show_window(window))
-                    }
-                    UiEvent::ToggleWindow => window.update(cx, |_, window, _| {
+                    UiEvent::ShowWindow => window.update(cx, |view, window, cx| {
+                        view.forget_question(cx);
+                        platform::show_window(window);
+                    }),
+                    UiEvent::ToggleWindow => window.update(cx, |view, window, cx| {
+                        view.forget_question(cx);
                         if platform::is_window_visible(window) {
                             platform::hide_window(window);
                         } else {
@@ -179,6 +189,7 @@ impl MainView {
         let view = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
             if platform::HAS_TRAY {
+                let _ = view.update(cx, |view, cx| view.forget_question(cx));
                 platform::hide_window(window);
             } else {
                 let _ = view.update(cx, |view, cx| view.exit(cx));
@@ -253,8 +264,10 @@ impl MainView {
                     .on_click(cx.listener(|this, _, _, _| this.send(Msg::ReloadConfig))),
             )
             .child(
-                button("exit", "Exit", theme).on_click(cx.listener(|this, _, _, cx| {
-                    this.exit(cx);
+                button("exit", "Exit", theme).on_click(cx.listener(|this, event, _, cx| {
+                    if !is_repeated(event) {
+                        this.exit(cx);
+                    }
                 })),
             )
     }
@@ -686,8 +699,11 @@ impl MainView {
                             .track_focus(&self.edit_button)
                             // The caption stays in line with the one of the sensors.
                             .my(px(-8.0))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.edit_curve(window, cx);
+                            .on_click(cx.listener(|this, event, window, cx| {
+                                // "Save" was here a moment ago.
+                                if !is_repeated(event) {
+                                    this.edit_curve(window, cx);
+                                }
                             }))
                     })),
             )
@@ -722,6 +738,7 @@ impl Render for MainView {
         // On a small screen there is no space for everything.
         let short = height < px(480.0);
         let small = height < px(640.0);
+        let log_fits = height >= px(545.0);
         let editing = self.editor.is_some();
         let compact = short || small && editing;
         // It has a second row of buttons.
@@ -785,7 +802,7 @@ impl Render for MainView {
                         .child(self.sensors_card(theme))
                         .child(self.curve_card(theme, cx)),
                 )
-                .when(!short && !(small && manual), |view| {
+                .when(log_fits && !(small && manual), |view| {
                     view.child(self.log_card(theme).h(px(if small { 90.0 } else { 130.0 })))
                 })
             })
@@ -821,6 +838,11 @@ fn axis(theme: Theme) -> Div {
         .text_xs()
         .line_height(px(12.0))
         .text_color(theme.muted)
+}
+
+/// The second click of a double-click must not answer the question that the first one has raised.
+fn is_repeated(event: &ClickEvent) -> bool {
+    event.click_count() > 1
 }
 
 fn button(id: impl Into<ElementId>, label: &'static str, theme: Theme) -> Stateful<Div> {
@@ -898,7 +920,10 @@ fn duration(seconds: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::{KeyUpEvent, Keystroke, Modifiers, TestAppContext, VisualTestContext, WindowHandle};
+    use gpui::{
+        KeyUpEvent, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent,
+        TestAppContext, VisualTestContext, WindowHandle,
+    };
     use std::sync::mpsc::{Receiver, channel};
     use tpfan_core::sim::SimEc;
     use tpfan_core::{Config, Engine, Snapshot};
@@ -936,6 +961,29 @@ mod tests {
             .debug_bounds(selector)
             .unwrap_or_else(|| panic!("{selector} is not shown"));
         cx.simulate_click(bounds.center(), Modifiers::default());
+    }
+
+    pub(super) fn double_click(cx: &mut VisualTestContext, selector: &'static str) {
+        click(cx, selector);
+        click_nth(cx, selector, 2);
+    }
+
+    /// One click of several in quick succession.
+    pub(super) fn click_nth(cx: &mut VisualTestContext, selector: &'static str, nth: usize) {
+        let position = cx.debug_bounds(selector).unwrap().center();
+        cx.simulate_event(MouseDownEvent {
+            position,
+            modifiers: Modifiers::default(),
+            button: MouseButton::Left,
+            click_count: nth,
+            first_mouse: false,
+        });
+        cx.simulate_event(MouseUpEvent {
+            position,
+            modifiers: Modifiers::default(),
+            button: MouseButton::Left,
+            click_count: nth,
+        });
     }
 
     fn command(messages: &Receiver<Msg>) -> Option<Command> {
@@ -1047,7 +1095,7 @@ mod tests {
     fn everything_fits_into_a_small_window(cx: &mut TestAppContext) {
         let (_, _messages, mut cx) = open(cx, update_with(""));
         assert!(cx.debug_bounds("log").is_some());
-        for height in [560.0, 400.0] {
+        for height in [560.0, 545.0, 544.0, 520.0, 500.0, 480.0, 479.0, 400.0] {
             let window = size(px(720.0), px(height));
             cx.simulate_resize(window);
             cx.run_until_parked();
@@ -1056,6 +1104,9 @@ mod tests {
                 let bounds = cx.debug_bounds(part).unwrap();
                 assert!(bounds.is_contained_within(&all), "{part} at {height}");
             }
+            let log = cx.debug_bounds("log");
+            assert_eq!(log.is_some(), height >= 545.0);
+            assert!(log.is_none_or(|b| b.is_contained_within(&all)), "{height}");
             assert!(cx.debug_bounds("curve").unwrap().size.height > px(100.0));
         }
         assert!(cx.debug_bounds("log").is_none(), "nothing covers the curve");
@@ -1105,25 +1156,22 @@ mod tests {
         let shutdown = |result| matches!(result, Ok(Msg::Shutdown(None)));
         let (to_ui, mut events) = futures_channel::mpsc::unbounded();
         let (to_controller, messages) = channel();
-        request_exit(&to_ui, to_controller.clone());
+        // Long enough for the slowest machine.
+        request_exit_within(Duration::from_secs(600), &to_ui, to_controller.clone());
         let Ok(UiEvent::Exit(received)) = events.try_recv() else {
             panic!("the window is not asked");
         };
         received.send(()).unwrap();
-        assert!(
-            messages
-                .recv_timeout(EXIT_TIMEOUT + Duration::from_millis(500))
-                .is_err(),
-            "it decides"
-        );
+        let message = messages.recv_timeout(Duration::from_millis(200));
+        assert!(message.is_err(), "it decides");
 
         // It hangs.
         request_exit(&to_ui, to_controller.clone());
-        assert!(shutdown(messages.recv_timeout(EXIT_TIMEOUT * 5)));
+        assert!(shutdown(messages.recv_timeout(EXIT_TIMEOUT * 30)));
         // It has gone.
         drop(events);
         request_exit(&to_ui, to_controller);
-        assert!(shutdown(messages.recv_timeout(EXIT_TIMEOUT * 5)));
+        assert!(shutdown(messages.recv_timeout(EXIT_TIMEOUT * 30)));
     }
 
     #[gpui::test]

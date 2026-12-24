@@ -117,7 +117,7 @@ impl Editor {
     fn fail(&mut self, error: impl Into<String>) {
         self.error = Some(error.into());
         self.asked = None;
-        // It is below the numbers, which can be all there is space for.
+        // It is the last one below the numbers, which can be all there is space for.
         self.panel_scroll.scroll_to_bottom();
     }
 
@@ -279,6 +279,17 @@ impl MainView {
         }
         cx.notify();
         ends
+    }
+
+    /// After a while, the user no longer remembers the question.
+    pub(super) fn forget_question(&mut self, cx: &mut Context<Self>) {
+        if let Some(editor) = &mut self.editor
+            && !editor.saving
+            && editor.asked.take().is_some()
+        {
+            editor.error = None;
+            cx.notify();
+        }
     }
 
     fn change(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Draft, usize)) {
@@ -602,8 +613,13 @@ impl MainView {
             )
             .child(div().w(px(8.0)))
             .child(
-                button_if(idle, "cancel", "Cancel", theme)
-                    .on_click(cx.listener(|this, _, window, cx| this.cancel_editing(window, cx))),
+                button_if(idle, "cancel", "Cancel", theme).on_click(cx.listener(
+                    |this, event, window, cx| {
+                        if !is_repeated(event) {
+                            this.cancel_editing(window, cx);
+                        }
+                    },
+                )),
             )
             .child(
                 save_button(can_save, editor.saving, theme)
@@ -874,20 +890,15 @@ impl MainView {
         let starts = starts.join(" ");
 
         let mut messages = vec![];
-        if let Some(error) = &editor.error {
-            // Alone, to be noticed. The next change brings back the others.
-            messages.push((theme.critical, error.clone()));
-        } else {
-            if outdated {
-                let text = "The curve has been changed in the configuration file. \
-                            Cancel to see it.";
-                messages.push((theme.critical, text.into()));
-            }
-            messages.extend(editor.draft.problems().into_iter().map(|p| match p {
-                Problem::Error(text) => (theme.critical, text),
-                Problem::Warning(text) => (theme.warning, text),
-            }));
+        if outdated {
+            let text = "The curve has been changed in the configuration file. Cancel to see it.";
+            messages.push((theme.critical, text.into()));
         }
+        messages.extend(editor.draft.problems().into_iter().map(|p| match p {
+            Problem::Error(text) => (theme.critical, text),
+            Problem::Warning(text) => (theme.warning, text),
+        }));
+        messages.extend(editor.error.iter().map(|e| (theme.critical, e.clone())));
         let hint = messages.is_empty().then(|| {
             div().text_color(theme.muted).child(
                 "Drag a step, or move it with the arrow keys. Double-click the chart to add one. \
@@ -1025,7 +1036,7 @@ fn save_button(enabled: bool, saving: bool, theme: Theme) -> Stateful<Div> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{click, open, press, update_with};
+    use super::super::tests::{click, click_nth, double_click, open, press, update_with};
     use super::*;
     use gpui::{Modifiers, TestAppContext, VisualTestContext, WindowHandle, WindowVisibility};
     use std::sync::mpsc::Receiver;
@@ -1449,6 +1460,69 @@ mod tests {
         assert!(f.messages.try_recv().is_err());
         click(&mut f.cx, "Edit curve");
         assert_eq!(f.curve()[0], (50, 0));
+    }
+
+    #[gpui::test]
+    fn a_double_click_does_not_answer_the_question(cx: &mut TestAppContext) {
+        let mut f = edit(cx, TWO_PROFILES);
+        press(&mut f.cx, "right");
+        for button in ["Cancel", "Exit"] {
+            double_click(&mut f.cx, button);
+            assert!(f.is_open() && f.messages.try_recv().is_err(), "{button}");
+            assert!(f.error().unwrap().contains("Not saved yet"), "{button}");
+        }
+        click(&mut f.cx, "Exit");
+        assert!(matches!(f.messages.try_recv(), Ok(Msg::Shutdown(None))));
+
+        // The second click of one on "Save" can be on this button.
+        click(&mut f.cx, "Cancel");
+        click(&mut f.cx, "Cancel");
+        click_nth(&mut f.cx, "Edit curve", 2);
+        assert!(!f.is_open());
+        click(&mut f.cx, "Edit curve");
+        assert!(f.is_open());
+    }
+
+    #[gpui::test]
+    fn questions_are_forgotten_with_the_window(cx: &mut TestAppContext) {
+        let mut f = edit(cx, TWO_PROFILES);
+        press(&mut f.cx, "right");
+        click(&mut f.cx, "Exit");
+        let forget = |f: &mut Fixture| {
+            let window = f.window;
+            window
+                .update(&mut f.cx, |view, _, cx| view.forget_question(cx))
+                .unwrap();
+            f.cx.run_until_parked();
+        };
+        forget(&mut f);
+        assert_eq!(f.error(), None);
+        click(&mut f.cx, "Exit");
+        assert!(f.messages.try_recv().is_err(), "it asks again");
+
+        // Other errors stay, and so does the wish to exit after saving.
+        let request = f.save();
+        f.answer(request, Err("The disk is full."));
+        forget(&mut f);
+        assert!(f.error().unwrap().contains("disk is full"));
+        let request = f.save();
+        click(&mut f.cx, "Exit");
+        forget(&mut f);
+        f.answer(request, Ok(TWO_PROFILES));
+        assert!(matches!(f.messages.try_recv(), Ok(Msg::Shutdown(None))));
+    }
+
+    #[gpui::test]
+    fn a_question_does_not_hide_the_warnings(cx: &mut TestAppContext) {
+        let mut f = edit(cx, "Active=2\nLevel=50 0\nLevel=60 7\n");
+        press(&mut f.cx, "tab delete");
+        let problems = f.with(|v| v.editor.as_ref().unwrap().draft.problems());
+        let Some(Problem::Warning(warning)) = problems.into_iter().next() else {
+            panic!("a fan that is always off is no problem?");
+        };
+        click(&mut f.cx, "Cancel");
+        assert!(f.shown(warning.leak()));
+        assert!(f.shown("Not saved yet. Cancel again to discard the changes."));
     }
 
     #[gpui::test]

@@ -32,6 +32,27 @@ pub fn restore(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Like [`restore`], before a file is read, and reports whether that was necessary. Otherwise
+/// removes the backup: it must not come back when the user deletes the file on purpose.
+pub fn recover(path: &Path) -> io::Result<bool> {
+    let was_missing = is_missing(path);
+    restore(path)?;
+    let restored = was_missing && !is_missing(path);
+    if !was_missing {
+        let _ = remove(&with_suffix(path, ".tmp-old"));
+    }
+    Ok(restored)
+}
+
+/// The file that a link refers to, even if that is missing, or `path` itself.
+pub fn resolve(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| match fs::read_link(path) {
+        // An absolute target replaces the directory.
+        Ok(target) => path.parent().unwrap_or(Path::new("")).join(target),
+        Err(_) => path.into(),
+    })
+}
+
 /// `replace` puts its first argument in the place of the second. It may move that to the third.
 fn replace_with(
     path: &Path,
@@ -286,6 +307,32 @@ mod tests {
         };
         replace_with(&f.file, b"new", replace, is_busy).unwrap();
         f.check("new");
+    }
+
+    #[test]
+    fn an_old_backup_does_not_come_back() {
+        let f = Fixture::new();
+        let backup = f.dir.join("a.ini.tmp-old");
+        fs::write(&backup, "older").unwrap();
+        assert!(!recover(&f.file).unwrap());
+        assert!(!backup.exists());
+        fs::rename(&f.file, &backup).unwrap();
+        assert!(recover(&f.file).unwrap());
+        fs::remove_file(&f.file).unwrap();
+        assert!(!recover(&f.file).unwrap());
+        assert!(!f.file.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolves_links_to_missing_files() {
+        let f = Fixture::new();
+        let link = f.dir.join("link.ini");
+        std::os::unix::fs::symlink("a.ini", &link).unwrap();
+        assert_eq!(resolve(&link), fs::canonicalize(&f.file).unwrap());
+        fs::remove_file(&f.file).unwrap();
+        assert_eq!(resolve(&link), f.file);
+        assert_eq!(resolve(&f.file), f.file);
     }
 
     #[test]

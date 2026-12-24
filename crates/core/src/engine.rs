@@ -287,10 +287,19 @@ impl<E: Ec> Engine<E> {
             return;
         }
         self.curve_changed = true;
-        self.last_level = self.last_level.and_then(|last| {
-            let last = old.get(last)?;
+        let current = self.snapshot.fan_ctrl;
+        self.last_level = self.last_level.and_then(|index| {
+            let last = old.get(index).filter(|l| matches(l.fan, current))?;
             let same_fan = (0..new.len()).filter(|&i| new[i].fan == last.fan);
-            same_fan.min_by_key(|&i| new[i].temp.abs_diff(last.temp))
+            Some(
+                match same_fan.min_by_key(|&i| new[i].temp.abs_diff(last.temp)) {
+                    Some(index) => index,
+                    // The step itself has got another fan level.
+                    None if new.len() == old.len() => index,
+                    // It has gone, so fall back to the one below.
+                    None => new.iter().rposition(|l| l.temp <= last.temp).unwrap_or(0),
+                },
+            )
         });
     }
 
@@ -507,11 +516,15 @@ impl<E: Ec> Engine<E> {
     }
 
     fn smart(&mut self) -> bool {
-        let current = self.snapshot.fan_ctrl;
+        let mut current = self.snapshot.fan_ctrl;
         let Some(temp) = self.snapshot.max_temp else {
             return false;
         };
         let levels = &self.config.profiles[self.snapshot.profile].levels;
+        if let (true, Some(last)) = (self.curve_changed, self.last_level) {
+            // The step that we are on may have got another fan level, which is yet to be set.
+            current = levels[last].fan;
+        }
         // If something else has changed the fan, our hysteresis must not keep it that way.
         self.last_level = self
             .last_level
@@ -1261,8 +1274,28 @@ mod tests {
         reload(&mut e, "Level=40 7\nLevel=50 0\nLevel=60 3 0 5\nLevel=78 7");
         assert_eq!(e.last_level, Some(3));
         reload(&mut e, "Level=50 0\nLevel=60 3");
-        assert_eq!(e.last_level, None, "there is no such fan level");
+        assert_eq!(e.last_level, Some(1), "the step is gone");
         assert_eq!(tick_at(&mut e, 68), [3, 3]);
+    }
+
+    #[test]
+    fn reload_applies_a_new_fan_level_of_the_step_in_use() {
+        let old = "Level=50 0\nLevel=60 3\nLevel=70 5\nLevel=80 7";
+        for (peak, temp, new, fan) in [
+            (65, 55, "Level=50 0\nLevel=60 4\nLevel=70 5\nLevel=80 7", 4),
+            (75, 62, "Level=50 0\nLevel=60 3\nLevel=70 6\nLevel=80 7", 6),
+            (65, 55, "Level=50 0\nLevel=61 2\nLevel=70 5\nLevel=80 7", 2),
+            // Without the step, nothing keeps the fan running.
+            (65, 55, "Level=50 0\nLevel=70 5\nLevel=80 7", 0),
+        ] {
+            let mut e = Engine::new(Fake::new(peak), Config::parse(old).0);
+            tick_at(&mut e, peak);
+            tick_at(&mut e, temp);
+            reload(&mut e, new);
+            assert_eq!(tick_at(&mut e, temp), [fan; 2], "{new}");
+            assert_eq!(tick_at(&mut e, temp), [fan; 2], "{new}");
+            assert_eq!(tick_at(&mut e, 50), [0, 0], "{new}");
+        }
     }
 
     #[test]

@@ -131,6 +131,20 @@ try {
         }
         Assert-CleanExit $case.How
     }
+
+    Start-Demo
+    Wait-Until 'fan is controlled' {
+        (Test-Path $log) -and (Select-String -Path $log -Pattern 'Smart: fan set' -Quiet)
+    }
+    $tray = [Native]::FindWindow('tpfanctrl-tray', [NullString]::Value)
+    [void][Native]::PostMessage($tray, $message, [IntPtr]::Zero, [IntPtr]0x7B)   # WM_CONTEXTMENU
+    Wait-Until 'the menu of the icon opens' {
+        [Native]::FindWindow('#32768', [NullString]::Value) -ne 0
+    }
+    foreach ($key in 0x26, 0x0D) {              # Up, to the last item, and Enter
+        [void][Native]::PostMessage($tray, 0x100, [IntPtr]$key, [IntPtr]::Zero)  # WM_KEYDOWN
+    }
+    Assert-CleanExit 'Exit in the menu of the icon'
 }
 finally {
     if (-not $process.HasExited) { $process.Kill(); $process.WaitForExit() }

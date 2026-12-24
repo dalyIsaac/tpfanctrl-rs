@@ -15,7 +15,7 @@ use tpfan_core::smart::Level;
 use tpfan_core::{Command, Ec, Engine, Snapshot, csv, curve};
 
 use crate::platform;
-use crate::replace::{replace_file, restore};
+use crate::replace::{recover, replace_file, resolve};
 
 pub type BoxedEc = Box<dyn Ec + Send>;
 
@@ -64,7 +64,8 @@ pub fn default_config() -> Config {
 /// Returns the configuration and notes for the log.
 pub fn load_config(path: &Path) -> Result<(Config, Vec<String>), String> {
     // A new file must not take the place of one that is only out of the way.
-    restore(path).map_err(|e| format!("Cannot restore {}: {e}", path.display()))?;
+    let restored =
+        recover(&resolve(path)).map_err(|e| format!("Cannot restore {}: {e}", path.display()))?;
     let text = match fs::read(path) {
         Ok(bytes) => decode(&bytes),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -77,13 +78,17 @@ pub fn load_config(path: &Path) -> Result<(Config, Vec<String>), String> {
         }
         Err(e) => return Err(format!("Cannot read {}: {e}", path.display())),
     };
-    Ok(Config::parse(&text))
+    let (config, mut notes) = Config::parse(&text);
+    if restored {
+        notes.push(format!("Restored {}", path.display()));
+    }
+    Ok((config, notes))
 }
 
 /// Writes a changed curve to the file and returns the new contents.
 fn save_curve(path: &Path, request: &SaveCurve) -> Result<Vec<u8>, String> {
     // Through a link, change the file itself instead of replacing the link.
-    let target = fs::canonicalize(path).unwrap_or_else(|_| path.into());
+    let target = resolve(path);
     let old = fs::read(&target).map_err(|error| match error.kind() {
         std::io::ErrorKind::NotFound => {
             format!("{} does not exist. Reload creates it.", path.display())
