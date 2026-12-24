@@ -33,9 +33,15 @@ powershell -ExecutionPolicy Bypass -File .\setup.ps1 -Startup
 ```
 
 It asks for administrator rights, installs PawnIO with winget if it is missing, copies the program to
-`C:\Program Files\tpfanctrl` and starts it. Leave out `-Startup` if it should not start at logon. To
-update, do the same with the new release; your `TPFanControl.ini` is kept. To remove the program and
-its settings, use `-Uninstall` instead. If you have used TPFanCtrl2, do step 3 below first.
+`C:\Program Files\tpfanctrl` and starts it. The release is not signed, so Windows may warn that the
+publisher is unknown. Leave out `-Startup` if it should not start at logon. It applies to the account
+that gives the administrator rights, so it does not help if that is not the one you log on with.
+
+If you have used TPFanCtrl2, first exit and remove it as in step 3 below, and put your
+`TPFanControl.ini` next to `setup.ps1`, which copies it.
+
+To update, do the same with the new release; your installed `TPFanControl.ini` and startup task are
+kept. To remove the program and its settings, use `-Uninstall` instead.
 
 ### By hand
 

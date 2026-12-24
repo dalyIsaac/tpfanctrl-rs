@@ -6,7 +6,11 @@ administrator rights and removes an existing installation.
 param([Parameter(Mandatory)][string]$Setup)
 $ErrorActionPreference = 'Stop'
 
-$Setup = (Resolve-Path $Setup).Path
+# A copy, as the test changes it.
+$release = Join-Path ([IO.Path]::GetTempPath()) 'setup-test'
+Remove-Item $release -Recurse -Force -ErrorAction SilentlyContinue
+Copy-Item (Split-Path (Resolve-Path $Setup)) $release -Recurse
+$Setup = Join-Path $release 'setup.ps1'
 $target = Join-Path $env:ProgramFiles 'tpfanctrl'
 $exe = Join-Path $target 'tpfanctrl.exe'
 $config = Join-Path $target 'TPFanControl.ini'
@@ -21,25 +25,42 @@ function Assert($What, $Condition) {
     Write-Host "ok: $What"
 }
 
+$text = "Active=2`r`nLevel=30 1`r`nLevel=70 7`r`nLog2File=1`r`n"
+$newConfig = Join-Path $release 'TPFanControl.ini'
+[IO.File]::WriteAllText($newConfig, $text)
 Invoke-Setup '-SkipPawnIO', '-NoStart'
+Assert 'settings next to setup.ps1 are copied' ([IO.File]::ReadAllText($config) -eq $text)
 foreach ($file in 'tpfanctrl.exe', 'LpcThinkpadEC.bin', 'LpcACPIEC.bin') {
     Assert "$file is installed" (Test-Path (Join-Path $target $file))
 }
 
-$text = "Active=2`r`nLevel=30 1`r`nLevel=70 7`r`nLog2File=1`r`n"
-[IO.File]::WriteAllText($config, $text)
 $process = Start-Process $exe -ArgumentList '--demo' -PassThru
 Start-Sleep 10
 Assert 'the installed program runs' (-not $process.HasExited)
 
-Invoke-Setup '-SkipPawnIO', '-NoStart'
+[IO.File]::WriteAllText($newConfig, 'Active=0')
+$module = Join-Path $target 'LpcACPIEC.bin'
+[IO.File]::WriteAllText($module, 'old')
+$action = New-ScheduledTaskAction -Execute $exe -Argument '"--demo" "--minimized"'
+[void](Register-ScheduledTask -TaskName tpfanctrl -Action $action)
+Invoke-Setup '-SkipPawnIO', '-Startup'
 Assert 'updating ends the running program' $process.HasExited
 Assert 'it handed the fan back' (Select-String -Path $log -Pattern 'Exit: fan set to' -Quiet)
 Assert 'updating keeps the settings' ([IO.File]::ReadAllText($config) -eq $text)
+Assert 'updating replaces files' (
+    (Get-FileHash $module).Hash -eq (Get-FileHash (Join-Path $release 'LpcACPIEC.bin')).Hash)
+$arguments = (Get-ScheduledTask -TaskName tpfanctrl).Actions[0].Arguments
+Assert 'updating keeps the startup task' ($arguments -eq '"--demo" "--minimized"')
+Start-Sleep 10
+$running = Get-CimInstance Win32_Process -Filter "Name='tpfanctrl.exe'"
+Assert 'it starts with the options of the task' ($running.CommandLine -like '*--demo*--minimized*')
 
-$action = New-ScheduledTaskAction -Execute $exe
-[void](Register-ScheduledTask -TaskName tpfanctrl -Action $action)
+# The installed copy, from its own folder.
+$Setup = Join-Path $target 'setup.ps1'
+Push-Location $target
 Invoke-Setup '-Uninstall'
+Pop-Location
+Remove-Item $release -Recurse -Force
 Assert 'the folder is removed' (-not (Test-Path $target))
 Assert 'the startup task is removed' (
     -not (Get-ScheduledTask -TaskName tpfanctrl -ErrorAction SilentlyContinue))

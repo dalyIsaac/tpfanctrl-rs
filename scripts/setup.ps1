@@ -3,8 +3,9 @@
 Installs or updates tpfanctrl in "Program Files", or removes it.
 .DESCRIPTION
 Run it from the folder to which the release was extracted. It asks for administrator rights,
-installs PawnIO with winget if it is missing, copies the program and starts it. An existing
-TPFanControl.ini is kept.
+installs PawnIO with winget if it is missing, copies the program and starts it. An installed
+TPFanControl.ini is kept; otherwise one next to this script is copied. An existing startup task is
+kept, too, and the program is started with its options.
 .PARAMETER Startup
 Also start tpfanctrl, minimized, when you log on.
 .PARAMETER NoStart
@@ -24,6 +25,9 @@ param(
     [switch]$Relaunched
 )
 $ErrorActionPreference = 'Stop'
+
+# The current directory of a process cannot be deleted. Set-Location does not change this one.
+[Environment]::CurrentDirectory = [Environment]::SystemDirectory
 
 $target = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'tpfanctrl'
 $exe = Join-Path $target 'tpfanctrl.exe'
@@ -71,7 +75,16 @@ public static extern bool PostMessage(IntPtr window, int message, IntPtr w, IntP
     throw 'tpfanctrl is still running. Exit it with the menu of its tray icon and run this again.'
 }
 
+# The task that starts the installed program at logon, if there is one.
+function Get-StartupTask {
+    Get-ScheduledTask -TaskPath '\' -TaskName tpfanctrl -ErrorAction SilentlyContinue |
+        Where-Object { $_.Actions[0].Execute -eq $exe }
+}
+
 function Install-Tpfanctrl {
+    if (-not [Environment]::Is64BitProcess) {
+        throw 'This is a 32-bit PowerShell, which has another "Program Files". Use the 64-bit one.'
+    }
     if ($PSScriptRoot -eq $target) {
         throw 'Run the setup.ps1 of the release you want to install, not the installed one.'
     }
@@ -90,24 +103,40 @@ function Install-Tpfanctrl {
     foreach ($file in $files) {
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot $file) -Destination $target -Force
     }
+    $config = Join-Path $PSScriptRoot 'TPFanControl.ini'
+    if ((Test-Path -LiteralPath $config) -and
+        -not (Test-Path -LiteralPath (Join-Path $target 'TPFanControl.ini'))) {
+        Copy-Item -LiteralPath $config -Destination $target
+        Write-Host 'Copied your TPFanControl.ini'
+    }
     Write-Host "Installed in $target"
 
-    if ($Startup) {
+    # Creating the task again would lose options such as --force.
+    $task = Get-StartupTask
+    if ($Startup -and $task) { Write-Host 'Kept the existing startup task' }
+    elseif ($Startup) {
         # It confirms this in a message box.
         $process = Start-Process $exe -ArgumentList '--install-startup', '--minimized' -Wait -PassThru
         if ($process.ExitCode -ne 0) { throw 'Could not set up starting at logon.' }
     }
-    if (-not $NoStart) { Start-Process $exe -WorkingDirectory $target }
+    if (-not $NoStart) {
+        $start = @{ FilePath = $exe; WorkingDirectory = $target }
+        if ($task -and $task.Actions[0].Arguments) { $start.ArgumentList = $task.Actions[0].Arguments }
+        Start-Process @start
+    }
 }
 
 function Uninstall-Tpfanctrl {
     Stop-Tpfanctrl
     Get-ScheduledTask -TaskPath '\' -TaskName tpfanctrl -ErrorAction SilentlyContinue |
         Unregister-ScheduledTask -Confirm:$false
-    # A folder in use as the current one cannot be deleted.
-    Set-Location ([Environment]::SystemDirectory)
-    if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Recurse -Force }
-    Write-Host "Removed $target. PawnIO can be removed in the Windows settings."
+    if (Test-Path -LiteralPath $target) {
+        Set-Location ([Environment]::SystemDirectory)
+        Get-ChildItem -LiteralPath $target -Force | Remove-Item -Recurse -Force
+        try { Remove-Item -LiteralPath $target -Force }
+        catch { Write-Host "The empty folder $target is in use. You can delete it later." }
+    }
+    Write-Host 'Removed tpfanctrl. PawnIO can be removed in the Windows settings.'
 }
 
 if (-not (Test-Administrator)) {
@@ -117,7 +146,10 @@ if (-not (Test-Administrator)) {
         if ($PSBoundParameters[$name]) { $arguments += "-$name" }
     }
     $shell = (Get-Process -Id $PID).Path
-    $process = Start-Process $shell -ArgumentList $arguments -Verb RunAs -Wait -PassThru
+    $process = Start-Process $shell -ArgumentList $arguments -Verb RunAs -PassThru `
+        -WorkingDirectory ([Environment]::SystemDirectory)
+    # Not -Wait, which could also wait for the tpfanctrl that it starts.
+    $process.WaitForExit()
     exit $process.ExitCode
 }
 
