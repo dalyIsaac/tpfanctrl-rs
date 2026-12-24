@@ -20,6 +20,8 @@ const DEFAULT_CONFIG: &str = include_str!("../../../TPFanControl.ini");
 
 /// How often to look for the EC driver again after it could not be opened.
 const RETRY_INTERVAL: Duration = Duration::from_secs(30);
+/// How often to read at least while that fails.
+const ERROR_INTERVAL: Duration = Duration::from_secs(5);
 
 #[cfg_attr(not(windows), allow(dead_code))]
 pub enum Msg {
@@ -75,6 +77,8 @@ pub struct Controller<O, P> {
     /// Where log files go.
     pub log_dir: PathBuf,
     pub config: Config,
+    /// Why the configuration is not the one in the file. Shown until it could be read.
+    pub config_error: Option<String>,
     /// Messages from before the controller started.
     pub log: Vec<String>,
     /// How long to leave the EC alone at first (`SecStartDelay`).
@@ -95,6 +99,7 @@ where
                 .push(format!("Waiting {} s", self.start_delay.as_secs()));
         }
         let start = Instant::now() + self.start_delay;
+        let mut last_error = None;
         let mut csv_started = false;
         // Windows reports these only once, so remember them for engines created later.
         let mut lid_closed = false;
@@ -114,6 +119,7 @@ where
             } else if engine.is_none() {
                 match (self.open_ec)() {
                     Ok(ec) => {
+                        last_error = None;
                         let mut new = Engine::new(ec, self.config.clone());
                         new.handle(Command::Lid { closed: lid_closed });
                         new.handle(Command::Suspend { suspended });
@@ -126,7 +132,10 @@ where
                             unit: self.config.unit,
                             ..Snapshot::default()
                         };
-                        self.log.push(error);
+                        if last_error.as_ref() != Some(&error) {
+                            self.log.push(error.clone());
+                            last_error = Some(error);
+                        }
                         self.emit(snapshot, true);
                     }
                 }
@@ -155,6 +164,10 @@ where
                 }
                 self.emit(snapshot, false);
                 wait = Duration::from_secs(self.config.cycle_secs);
+                if engine.snapshot().read_errors > 0 {
+                    // Do not stay blind for longer than necessary.
+                    wait = wait.min(ERROR_INTERVAL);
+                }
             }
             for ack in acks.drain(..) {
                 let _ = ack.try_send(());
@@ -180,11 +193,15 @@ where
                         Ok((config, warnings)) => {
                             self.log.extend(warnings);
                             self.config = config.clone();
+                            self.config_error = None;
                             if let Some(engine) = &mut engine {
                                 engine.handle(Command::Reload(Box::new(config)));
                             }
                         }
-                        Err(error) => self.log.push(format!("{error}; nothing changed")),
+                        Err(error) => {
+                            self.log.push(format!("{error}. Nothing changed."));
+                            self.config_error = Some(error);
+                        }
                     },
                     Ok(Msg::Command(command)) => {
                         if let Some(engine) = &mut engine {
@@ -214,7 +231,10 @@ where
         }
     }
 
-    fn emit(&mut self, snapshot: Snapshot, disconnected: bool) {
+    fn emit(&mut self, mut snapshot: Snapshot, disconnected: bool) {
+        if snapshot.fault.is_none() {
+            snapshot.fault.clone_from(&self.config_error);
+        }
         let time = platform::local_time();
         let log: Vec<_> = self
             .log
@@ -312,6 +332,7 @@ mod tests {
                 config: load_config(&config_path).unwrap().0,
                 config_path,
                 log_dir,
+                config_error: None,
                 log: vec![],
                 start_delay: Duration::ZERO,
                 open_ec: move || {
@@ -431,7 +452,13 @@ mod tests {
         let update = f.next();
         assert_eq!(update.config.cycle_secs, 60);
         assert_eq!(update.snapshot.fan_ctrl, 6);
-        assert!(update.log[0].contains("nothing changed"), "{update:?}");
+        assert!(update.log[0].contains("Nothing changed"), "{update:?}");
+        assert!(update.snapshot.fault.is_some());
+
+        fs::remove_dir(&path).unwrap();
+        fs::write(&path, "Cycle=60\nLevel=30 5\n").unwrap();
+        f.send.send(Msg::ReloadConfig).unwrap();
+        assert_eq!(f.next().snapshot.fault, None);
         f.stop();
     }
 
@@ -455,6 +482,7 @@ mod tests {
             config_path: PathBuf::new(),
             log_dir: PathBuf::new(),
             config: Config::default(),
+            config_error: None,
             log: vec![],
             start_delay: Duration::from_secs(600),
             open_ec: || panic!("too early"),

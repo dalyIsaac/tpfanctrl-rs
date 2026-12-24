@@ -5,7 +5,7 @@ Fan control for ThinkPads on Windows 10 and 11 (x64). A Rust port of
 integrity turned on. Instead of TVicPort it uses [PawnIO](https://pawnio.eu), a signed open-source
 driver.
 
-![Main window](docs/screenshot.png)
+![Main window](https://raw.githubusercontent.com/dalyIsaac/tpfanctrl-rs/main/docs/screenshot.png)
 
 - **Modes**: BIOS (the firmware decides), smart (one or two temperature curves), manual.
 - **Tray icon** showing the highest temperature, coloured by how hot it is. Hover for a summary,
@@ -107,11 +107,11 @@ Both rely on a model of the EC. They do not show that a real one behaves like it
 
 - Of all EC registers, the program only ever writes the two for the fan.
 - Before it first changes the fan, it starts a second `tpfanctrl.exe`, the watchdog. If the program
-  ends without having handed the fan back to the firmware, the watchdog does that. It cannot help
-  if both are killed, for example by ending the whole process tree.
+  ends without having handed the fan back to the firmware, or hangs for three minutes, the watchdog
+  does that. It cannot help if both are killed, for example by ending the whole process tree.
 
 ## License
 
-[MIT](LICENSE). The PawnIO modules in `pawnio` are [LGPL-2.1-or-later](pawnio/COPYING).
+[MIT](LICENSE). The PawnIO modules in `pawnio` are [LGPL-2.1-or-later](https://github.com/dalyIsaac/tpfanctrl-rs/blob/main/pawnio/COPYING).
 TPFanCtrl2, on whose behaviour this is based, is in the public domain. The way PawnIO is used follows
 [mews-se/TPFanCtrl2](https://github.com/mews-se/TPFanCtrl2), also in the public domain.

@@ -51,12 +51,29 @@ pub fn mode_summary(snapshot: &Snapshot, config: &Config) -> String {
             .clone(),
         mode => mode.label().into(),
     };
-    if snapshot.read_only {
+    if snapshot.read_only && !snapshot.ready && snapshot.fault.is_none() {
+        "Waiting to start".into()
+    } else if snapshot.read_only {
         "Monitoring only".into()
     } else if snapshot.held {
         format!("{mode} (paused)")
     } else {
         mode
+    }
+}
+
+/// Who controls the fan, in a sentence.
+pub fn explanation(snapshot: &Snapshot) -> &'static str {
+    if snapshot.read_only {
+        "Nothing is changed."
+    } else if snapshot.held {
+        "The firmware controls the fan until the lid is open."
+    } else {
+        match snapshot.mode {
+            Mode::Bios => "The firmware controls the fan.",
+            Mode::Smart => "The fan follows the curve below.",
+            Mode::Manual => "Until it gets too hot.",
+        }
     }
 }
 

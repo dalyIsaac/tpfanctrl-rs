@@ -2,9 +2,13 @@
 //!
 //! A second process waits at the other end of a pipe. Before the fan is taken from the firmware it
 //! is told so, and again when the fan has been handed back. The pipe closes when the program ends
-//! for whatever reason; if the fan was not handed back by then, the second process does it.
+//! for whatever reason; if the fan was not handed back by then, the second process does it. It also
+//! does it if the program hangs.
 
 use std::io::{self, Read, Write};
+use std::sync::mpsc::{RecvTimeoutError, channel};
+use std::thread;
+use std::time::Duration;
 
 use tpfan_ec::{EcBus, EcError, FAN_BIOS, PortIo, reg};
 
@@ -48,20 +52,50 @@ impl Watchdog {
     }
 }
 
-/// The second process: returns once `pipe` closes, and whether the fan has to be handed back.
-pub fn wait(mut pipe: impl Read) -> bool {
+/// The second process: watches over the program at the other end of `pipe` until that ends, and
+/// returns whether the fan has to be handed back then.
+///
+/// The program reports in every cycle. If it goes silent for `patience` while the fan is
+/// overridden, it hangs, and `hand_back` is called. Should it wake up again, it takes the fan back.
+pub fn watch(
+    mut pipe: impl Read + Send + 'static,
+    patience: Duration,
+    mut hand_back: impl FnMut() -> bool,
+) -> bool {
+    let (send, receive) = channel();
+    thread::spawn(move || {
+        let mut buffer = [0; 64];
+        loop {
+            match pipe.read(&mut buffer) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if send.send(buffer[n - 1]).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
     let mut state = HANDED_BACK;
-    let mut buffer = [0; 64];
+    let mut wait = patience;
     loop {
-        match pipe.read(&mut buffer) {
-            Ok(0) => break,
-            Ok(n) => state = buffer[n - 1],
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(_) => break,
+        match receive.recv_timeout(wait) {
+            Ok(new) => {
+                state = new;
+                wait = patience;
+            }
+            Err(RecvTimeoutError::Disconnected) => return state != HANDED_BACK,
+            Err(RecvTimeoutError::Timeout) => {
+                let done = state == HANDED_BACK || hand_back();
+                wait = if done { patience } else { patience.min(RETRY) };
+            }
         }
     }
-    state != HANDED_BACK
 }
+
+const RETRY: Duration = Duration::from_secs(1);
 
 /// Coordinates EC access with other programs.
 pub trait SharedLock {
@@ -190,6 +224,16 @@ mod tests {
     }
     use Event::*;
 
+    #[derive(Clone, Copy, Debug, Default, PartialEq)]
+    enum SecondFan {
+        #[default]
+        Real,
+        /// The EC does not keep the bit that selects it.
+        Unselectable,
+        /// It can be selected, but the registers always have this value.
+        Constant(u8),
+    }
+
     #[derive(Default)]
     struct World {
         events: Vec<Event>,
@@ -205,6 +249,12 @@ mod tests {
         /// What the watchdog was told last. `None` if it is not running.
         watchdog: Option<u8>,
         second_fan_dead: bool,
+        second_fan: SecondFan,
+        /// How many of the next writes to get lost: levels for the second fan, and selections.
+        lost_levels: u32,
+        lost_selections: u32,
+        /// The port access that delivers a wrong byte, and what is wrong with it.
+        garbled: Option<(u32, u8)>,
         lock_taken: bool,
         cpu: u8,
         fans: [u8; 2],
@@ -220,7 +270,12 @@ mod tests {
 
         /// Whether nothing would hand the fan back if the program disappeared now.
         fn is_abandoned(&self) -> bool {
-            let ours = self.fans.iter().any(|fan| fan & FAN_BIOS == 0);
+            let real = if self.second_fan == SecondFan::Real {
+                2
+            } else {
+                1
+            };
+            let ours = self.fans[..real].iter().any(|fan| fan & FAN_BIOS == 0);
             ours && (self.watchdog != Some(OVERRIDDEN) || self.watchdog_dead)
         }
     }
@@ -260,7 +315,12 @@ mod tests {
             }
             Ok(match port {
                 0x1604 => self.output.is_some().into(),
-                0x1600 => self.output.take().unwrap_or(0xFF),
+                0x1600 => {
+                    let wrong = world
+                        .garbled
+                        .filter(|(access, _)| *access == world.accesses);
+                    self.output.take().unwrap_or(0xFF) ^ wrong.map_or(0, |(_, bits)| bits)
+                }
                 _ => 0xFF,
             })
         }
@@ -281,18 +341,35 @@ mod tests {
             let selected = usize::from(world.selected & 1);
             match self.input[..] {
                 [0x80, register] => {
-                    self.output = Some(match register {
-                        reg::FAN => world.fans[selected],
-                        reg::FAN_SELECT => world.selected,
-                        reg::FAN_RPM_HI => 0x0B,
-                        reg::TEMP0 => world.cpu,
-                        _ => 0,
+                    let fan = world.fans[selected];
+                    self.output = Some(match (register, world.second_fan) {
+                        (
+                            reg::FAN | reg::FAN_RPM_LO | reg::FAN_RPM_HI,
+                            SecondFan::Constant(value),
+                        ) if selected == 1 => value,
+                        (register, _) => match register {
+                            reg::FAN => fan,
+                            reg::FAN_SELECT => world.selected,
+                            reg::FAN_RPM_HI if fan & 0x7F != 0 => 0x0B,
+                            reg::TEMP0 => world.cpu,
+                            _ => 0,
+                        },
                     });
                 }
-                [0x81, reg::FAN_SELECT, value] => world.selected = value,
+                [0x81, reg::FAN_SELECT, value] => {
+                    if world.lost_selections > 0 {
+                        world.lost_selections -= 1;
+                    } else if world.second_fan != SecondFan::Unselectable {
+                        world.selected = value;
+                    }
+                }
                 [0x81, reg::FAN, value] => {
                     if selected == 1 && world.second_fan_dead {
                         return Err(EcError::Port(5));
+                    }
+                    if selected == 1 && world.lost_levels > 0 {
+                        world.lost_levels -= 1;
+                        return Ok(());
                     }
                     world.fans[selected] = value;
                     world.events.push(Fan(selected, value));
@@ -389,7 +466,24 @@ mod tests {
             world.cannot_spawn = true;
         }
         ec.lock().unwrap();
-        assert_eq!(world.lock().unwrap().fans, [FAN_BIOS; 2]);
+        // Not in the assertion, as `ec` could not be dropped if that fails.
+        let fans = world.lock().unwrap().fans;
+        assert_eq!(fans, [FAN_BIOS; 2]);
+    }
+
+    #[test]
+    fn it_is_even_handed_back_without_the_lock() {
+        let (mut ec, world) = setup();
+        ec.write(reg::FAN, 0).unwrap();
+        {
+            let mut world = world.lock().unwrap();
+            world.watchdog_dead = true;
+            world.cannot_spawn = true;
+            world.lock_taken = true;
+        }
+        assert!(ec.lock().is_err());
+        let fans = world.lock().unwrap().fans;
+        assert_eq!(fans, [FAN_BIOS; 2]);
     }
 
     #[test]
@@ -539,6 +633,111 @@ mod tests {
         }
     }
 
+    #[test]
+    fn no_wrong_byte_prevents_handing_back() {
+        let hand_back = |garbled: Option<(u32, u8)>| {
+            let (mut ec, world) = setup();
+            for fan in [1, 0] {
+                ec.write(reg::FAN_SELECT, fan).unwrap();
+                ec.write(reg::FAN, 0).unwrap();
+            }
+            {
+                let mut world = world.lock().unwrap();
+                world.accesses = 0;
+                world.garbled = garbled;
+            }
+            drop(ec);
+            let world = world.lock().unwrap();
+            assert_eq!(world.fans, [FAN_BIOS; 2], "{garbled:02x?}");
+            world.accesses
+        };
+        for access in 1..=hand_back(None) {
+            for bits in [1, FAN_BIOS, 0xFF] {
+                hand_back(Some((access, bits)));
+            }
+        }
+    }
+
+    #[test]
+    fn a_second_fan_that_never_turned_is_not_forgotten() {
+        for lost in 1..5 {
+            let (mut e, world) = engine("");
+            assert_eq!(tick_at(&mut e, &world, 45), [0, 0]);
+            world.lock().unwrap().lost_levels = lost;
+            e.handle(Command::SetMode(Mode::Bios));
+            assert_eq!(tick_at(&mut e, &world, 95), [FAN_BIOS; 2], "{lost}");
+        }
+    }
+
+    /// The second process knows nothing about what has worked before.
+    #[test]
+    fn a_watchdog_does_not_take_one_fan_for_the_other() {
+        for lost in 0..12 {
+            let (ec, world) = setup();
+            drop(ec);
+            {
+                let mut world = world.lock().unwrap();
+                world.fans = [0, 0];
+                world.lost_selections = lost;
+            }
+            let ports = TestPorts {
+                world: world.clone(),
+                input: vec![],
+                output: None,
+            };
+            EcBus::new(ports).restore_bios().unwrap();
+            assert_eq!(world.lock().unwrap().fans, [FAN_BIOS; 2], "{lost}");
+        }
+    }
+
+    #[test]
+    fn a_watchdog_is_content_with_the_only_fan() {
+        for kind in [SecondFan::Constant(0), SecondFan::Unselectable] {
+            let (ec, world) = setup();
+            drop(ec);
+            {
+                let mut world = world.lock().unwrap();
+                world.fans = [0, 0];
+                world.second_fan = kind;
+            }
+            let ports = TestPorts {
+                world: world.clone(),
+                input: vec![],
+                output: None,
+            };
+            assert_eq!(EcBus::new(ports).restore_bios(), Ok(()), "{kind:?}");
+            assert_eq!(world.lock().unwrap().fans[0], FAN_BIOS);
+        }
+    }
+
+    #[test]
+    fn a_second_fan_that_could_be_selected_must_stay_selectable() {
+        let (mut ec, world) = setup();
+        ec.write(reg::FAN_SELECT, 1).unwrap();
+        ec.write(reg::FAN_SELECT, 0).unwrap();
+        world.lock().unwrap().lost_selections = 3;
+        assert!(ec.write(reg::FAN_SELECT, 1).is_err());
+    }
+
+    #[test]
+    fn models_with_one_fan_work() {
+        let kinds = [0, 7, FAN_BIOS, 0xFF].map(SecondFan::Constant);
+        for kind in kinds.into_iter().chain([SecondFan::Unselectable]) {
+            let (mut e, world) = engine("");
+            world.lock().unwrap().second_fan = kind;
+            for (temp, level) in [(65, 3), (85, 7), (45, 0)] {
+                assert_eq!(tick_at(&mut e, &world, temp)[0], level, "{kind:?}");
+                assert_eq!(e.snapshot().fault, None, "{kind:?}");
+                events(&world);
+                tick_at(&mut e, &world, temp);
+                let wrote = events(&world).iter().any(|e| matches!(e, Fan(..)));
+                assert!(!wrote, "{kind:?}");
+            }
+            assert!(e.shut_down(), "{kind:?}");
+            assert_eq!(world.lock().unwrap().fans[0], FAN_BIOS, "{kind:?}");
+        }
+    }
+
     mod properties {
         use super::*;
         use crate::Command;
@@ -563,6 +762,14 @@ mod tests {
             "Level=50 0\nLevel=60 3 5\nLevel=80 7 2 4\nLevel=90 128",
             "Level=40 1\nLevel=70 5\nLevel=70 7\nLevel=85 64\nLevel2=30 2\nMaxReadErrors=1",
         ];
+
+        fn second_fan() -> impl Strategy<Value = SecondFan> {
+            prop_oneof![
+                4 => Just(SecondFan::Real),
+                1 => Just(SecondFan::Unselectable),
+                1 => prop::sample::select(&[0, 7, 0x80, 0xFF][..]).prop_map(SecondFan::Constant),
+            ]
+        }
 
         fn command() -> impl Strategy<Value = Command> {
             prop_oneof![
@@ -608,8 +815,9 @@ mod tests {
         }
 
         /// Without the curve that `engine` adds.
-        fn start(config: &str) -> (Engine<TestEc>, Shared) {
+        fn start(config: &str, second_fan: SecondFan) -> (Engine<TestEc>, Shared) {
             let (ec, world) = setup();
+            world.lock().unwrap().second_fan = second_fan;
             (Engine::new(ec, Config::parse(config).0), world)
         }
 
@@ -630,9 +838,10 @@ mod tests {
             #[test]
             fn fan_is_never_abandoned(
                 config in prop::sample::select(&CONFIGS[..]),
+                second_fan in second_fan(),
                 steps in prop::collection::vec(step(), 1..40),
             ) {
-                let (mut e, world) = start(config);
+                let (mut e, world) = start(config, second_fan);
                 for step in steps {
                     run(&mut e, &world, step.clone());
                     let w = world.lock().unwrap();
@@ -648,10 +857,11 @@ mod tests {
             #[test]
             fn recovers_from_everything(
                 config in prop::sample::select(&CONFIGS[..]),
+                second_fan in second_fan(),
                 steps in prop::collection::vec(step(), 0..30),
                 temp in 20..110u8,
             ) {
-                let (mut e, world) = start(config);
+                let (mut e, world) = start(config, second_fan);
                 for step in steps {
                     run(&mut e, &world, step);
                 }
@@ -663,7 +873,14 @@ mod tests {
                 let s = e.snapshot();
                 prop_assert_eq!(s.read_errors, 0);
                 prop_assert_eq!(s.max_temp, Some(i32::from(temp)));
-                prop_assert_eq!(fans[0], fans[1]);
+                prop_assert_eq!(&s.fault.as_ref().filter(|f| f.contains("accept")), &None);
+                if second_fan == SecondFan::Real {
+                    prop_assert_eq!(fans[0], fans[1]);
+                    if fans[0] == FAN_BIOS {
+                        let told = world.lock().unwrap().watchdog;
+                        prop_assert_ne!(told, Some(OVERRIDDEN), "there is nothing left to guard");
+                    }
+                }
                 if s.held || s.mode == Mode::Bios {
                     prop_assert_eq!(fans[0], FAN_BIOS);
                 } else if s.mode == Mode::Manual {
@@ -685,10 +902,11 @@ mod tests {
             #[test]
             fn suspend_hands_the_fan_back_at_once(
                 config in prop::sample::select(&CONFIGS[..]),
+                second_fan in second_fan(),
                 steps in prop::collection::vec(step(), 0..30),
                 locked: bool,
             ) {
-                let (mut e, world) = start(config);
+                let (mut e, world) = start(config, second_fan);
                 for step in steps {
                     run(&mut e, &world, step);
                 }
@@ -696,17 +914,65 @@ mod tests {
                 world.lock().unwrap().lock_taken = locked;
                 e.handle(Command::Suspend { suspended: true });
                 e.tick();
-                prop_assert_eq!(world.lock().unwrap().fans, [FAN_BIOS; 2]);
+                let fans = world.lock().unwrap().fans;
+                prop_assert_eq!(fans[0], FAN_BIOS);
+                if second_fan == SecondFan::Real {
+                    prop_assert_eq!(fans[1], FAN_BIOS);
+                }
             }
         }
     }
 
+    const LONG: Duration = Duration::from_secs(60);
+
     #[test]
     fn second_process_acts_on_the_last_state() {
-        assert!(!wait(&[][..]), "never overridden");
-        assert!(wait(&[OVERRIDDEN][..]));
-        assert!(!wait(&[OVERRIDDEN, OVERRIDDEN, HANDED_BACK][..]));
-        let long: Vec<u8> = [HANDED_BACK, OVERRIDDEN].repeat(100);
-        assert!(wait(&long[..]));
+        let watch = |told: &[u8]| {
+            let told = io::Cursor::new(told.to_vec());
+            watch(told, LONG, || panic!("it does not hang"))
+        };
+        assert!(!watch(&[]), "never overridden");
+        assert!(watch(&[OVERRIDDEN]));
+        assert!(!watch(&[OVERRIDDEN, OVERRIDDEN, HANDED_BACK]));
+        assert!(watch(&[HANDED_BACK, OVERRIDDEN].repeat(100)));
+    }
+
+    #[test]
+    fn second_process_acts_if_the_program_hangs() {
+        struct Hanging(Option<u8>, std::sync::mpsc::Receiver<()>);
+        impl Read for Hanging {
+            fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+                if let Some(state) = self.0.take() {
+                    buffer[0] = state;
+                    return Ok(1);
+                }
+                let _ = self.1.recv(); // until the program ends
+                Ok(0)
+            }
+        }
+        let (program, pipe) = channel();
+        let mut program = Some(program);
+        let mut attempts = 0;
+        let patience = Duration::from_millis(20);
+        let unfinished = watch(Hanging(Some(OVERRIDDEN), pipe), patience, || {
+            attempts += 1;
+            if attempts == 3 {
+                program = None;
+            }
+            attempts >= 2
+        });
+        assert!(unfinished);
+        assert!(
+            attempts >= 3,
+            "tries again if that fails, and later in any case"
+        );
+
+        let (program, pipe) = channel::<()>();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(100));
+            drop(program);
+        });
+        let idle = Hanging(Some(HANDED_BACK), pipe);
+        assert!(!watch(idle, patience, || panic!("nothing to hand back")));
     }
 }

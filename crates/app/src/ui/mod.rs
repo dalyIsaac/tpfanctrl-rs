@@ -12,9 +12,9 @@ use std::time::Duration;
 use futures_channel::mpsc::UnboundedReceiver;
 use futures_util::StreamExt;
 use gpui::{
-    AnyElement, App, Bounds, Context, Div, ElementId, FontWeight, MouseMoveEvent, Pixels, QuitMode,
-    ScrollHandle, SharedString, Stateful, TitlebarOptions, Window, WindowBounds, WindowOptions,
-    div, prelude::*, px, relative, size,
+    AnyElement, App, Bounds, Context, Div, ElementId, FocusHandle, FontWeight, KeyDownEvent,
+    MouseMoveEvent, Pixels, QuitMode, ScrollHandle, SharedString, Stateful, TitlebarOptions,
+    Window, WindowBounds, WindowOptions, div, prelude::*, px, relative, size,
 };
 use tpfan_core::smart::{self, FULL_SPEED};
 use tpfan_core::{Command, Mode, SensorReading, tray};
@@ -58,10 +58,15 @@ pub fn run(options: Options, controller: Sender<Msg>, mut events: UnboundedRecei
         })
         .detach();
 
-        let bounds = Bounds::centered(None, size(px(860.0), px(700.0)), cx);
+        // Leave space for the title bar, which gpui adds.
+        let available = cx
+            .primary_display()
+            .map_or(px(700.0), |d| d.visible_bounds().size.height - px(48.0));
+        let height = px(700.0).min(available).max(px(400.0));
+        let bounds = Bounds::centered(None, size(px(860.0), height), cx);
         let window_options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
-            window_min_size: Some(size(px(720.0), px(560.0))),
+            window_min_size: Some(size(px(720.0), px(560.0).min(height))),
             titlebar: Some(TitlebarOptions {
                 title: Some("tpfanctrl".into()),
                 ..Default::default()
@@ -122,6 +127,8 @@ pub fn run(options: Options, controller: Sender<Msg>, mut events: UnboundedRecei
 }
 
 struct MainView {
+    /// Of the window as a whole, so that it gets key presses.
+    focus: FocusHandle,
     controller: Sender<Msg>,
     config_path: PathBuf,
     current: Option<Update>,
@@ -142,7 +149,10 @@ impl MainView {
     ) -> Self {
         cx.observe_window_appearance(window, |_, _, cx| cx.notify())
             .detach();
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
         Self {
+            focus,
             controller,
             config_path,
             current: None,
@@ -403,12 +413,7 @@ impl MainView {
             };
             (label, Command::SetManual(level), manual_level == level)
         });
-        let hint = match mode {
-            Some(Mode::Bios) => "The firmware controls the fan.",
-            Some(Mode::Smart) => "The fan follows the curve below.",
-            Some(Mode::Manual) => "Until it gets too hot.",
-            None => "",
-        };
+        let hint = snapshot.map_or("", tray::explanation);
 
         div()
             .flex()
@@ -443,6 +448,8 @@ impl MainView {
                     .px_3()
                     .py_1()
                     .rounded_md()
+                    .border_1()
+                    .border_color(gpui::transparent_black())
                     .child(label)
                     .map(|item| match (selected, enabled) {
                         (true, true) => item
@@ -453,9 +460,11 @@ impl MainView {
                         (_, false) => item.text_color(theme.muted).opacity(0.6),
                     })
                     .when(enabled, |item| {
-                        item.on_click(cx.listener(move |this, _, _, _| {
-                            this.send(Msg::Command(command.clone()));
-                        }))
+                        item.tab_index(0)
+                            .focus_visible(|s| s.border_color(theme.text))
+                            .on_click(cx.listener(move |this, _, _, _| {
+                                this.send(Msg::Command(command.clone()));
+                            }))
                     })
             })
             .collect::<Vec<_>>();
@@ -596,6 +605,15 @@ impl Render for MainView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::new(window.appearance());
         div()
+            .track_focus(&self.focus)
+            .on_key_down(|event: &KeyDownEvent, window, cx| {
+                let stroke = &event.keystroke;
+                if stroke.key == "tab" && stroke.modifiers.shift {
+                    window.focus_prev(cx);
+                } else if stroke.key == "tab" {
+                    window.focus_next(cx);
+                }
+            })
             .size_full()
             .flex()
             .flex_col()
@@ -674,6 +692,8 @@ fn button(id: impl Into<ElementId>, label: &'static str, theme: Theme) -> Statef
         .bg(theme.card)
         .cursor_pointer()
         .hover(|s| s.bg(theme.hover))
+        .tab_index(0)
+        .focus_visible(|s| s.border_color(theme.accent))
         .child(label)
 }
 
@@ -729,7 +749,7 @@ fn duration(seconds: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::{Modifiers, TestAppContext, VisualTestContext, WindowHandle};
+    use gpui::{KeyUpEvent, Keystroke, Modifiers, TestAppContext, VisualTestContext, WindowHandle};
     use std::sync::Arc;
     use std::sync::mpsc::{Receiver, channel};
     use tpfan_core::sim::SimEc;
@@ -837,6 +857,25 @@ mod tests {
         click(&mut cx, "Reload");
         assert!(matches!(messages.try_recv(), Ok(Msg::ReloadConfig)));
         click(&mut cx, "Exit");
+        assert!(matches!(messages.try_recv(), Ok(Msg::Shutdown(None))));
+    }
+
+    fn press(cx: &mut VisualTestContext, keys: &'static str) {
+        for key in keys.split(' ') {
+            cx.simulate_keystrokes(key);
+            let keystroke = Keystroke::parse(key).unwrap();
+            cx.simulate_event(KeyUpEvent { keystroke });
+        }
+    }
+
+    #[gpui::test]
+    fn works_with_the_keyboard(cx: &mut TestAppContext) {
+        let (_, messages, mut cx) = open(cx, update_with(""));
+        press(&mut cx, "tab tab enter");
+        assert!(matches!(messages.try_recv(), Ok(Msg::ReloadConfig)));
+        press(&mut cx, "tab tab enter");
+        assert_eq!(command(&messages), Some(Command::SetMode(Mode::Bios)));
+        press(&mut cx, "shift-tab enter");
         assert!(matches!(messages.try_recv(), Ok(Msg::Shutdown(None))));
     }
 

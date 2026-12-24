@@ -30,10 +30,14 @@ pub fn message(text: &str) {
     }
 }
 
+pub fn is_elevated() -> bool {
+    // SAFETY: no preconditions.
+    unsafe { IsUserAnAdmin() != 0 }
+}
+
 /// Starts an elevated copy if necessary. Returns whether this process should end.
 pub fn relaunch_elevated(options: &[String]) -> bool {
-    // SAFETY: no preconditions.
-    if unsafe { IsUserAnAdmin() } != 0 {
+    if is_elevated() {
         return false;
     }
     let Ok(exe) = std::env::current_exe() else {
@@ -207,7 +211,7 @@ pub fn install_startup(options: &[String]) -> Result<String, String> {
     let _ = std::fs::remove_file(&file);
     result?;
 
-    let mut text = String::from("tpfanctrl will start when you log on.");
+    let mut text = format!("tpfanctrl will start when {user} logs on.");
     let protected = variable("ProgramFiles").is_ok_and(|dir| exe.starts_with(dir));
     if !protected {
         text += &format!(

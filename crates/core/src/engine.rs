@@ -1,5 +1,7 @@
 //! Reads the EC, decides what the fan should do, and does it.
 
+use std::time::{Duration, Instant};
+
 use tpfan_ec::reg;
 
 use crate::config::{Config, HotkeyAction, SENSOR_COUNT};
@@ -94,7 +96,7 @@ pub struct SensorReading {
 /// What the UI and the tray icon show.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Snapshot {
-    /// Whether the EC has been read at least once.
+    /// Whether there are current readings.
     pub ready: bool,
     pub sensors: Vec<SensorReading>,
     pub max_temp: Option<i32>,
@@ -132,6 +134,9 @@ struct Sample {
 /// Speeds above this are glitches while the EC updates the two bytes.
 const MAX_RPM: u16 = 0x1FFF;
 
+/// How long to control the fan without readings, unless `MaxReadErrors` ends that earlier.
+const BLIND_TIME: Duration = Duration::from_secs(60);
+
 pub struct Engine<E> {
     ec: E,
     config: Config,
@@ -145,10 +150,15 @@ pub struct Engine<E> {
     /// The last attempt to set the fans did not succeed for both, or nothing has been set yet since
     /// the mode was entered.
     unfinished: bool,
-    fan2_ctrl: u8,
-    /// For how many cycles in a row a second fan seems to turn. Models with one fan may report
-    /// anything for the other.
-    second_fan_cycles: u8,
+    fan2_ctrl: Option<u8>,
+    fan2_rpm: u16,
+    /// How often level or speed of the second fan have changed. On a model with one fan the
+    /// registers may contain anything, but that does not change.
+    fan2_changes: u8,
+    /// The last time everything could be read.
+    last_good: Instant,
+    /// The fan has been handed back because reading fails.
+    gave_up: bool,
     /// Do not clear the fault before the user changes something.
     keep_fault: bool,
     /// Effective mode in the previous cycle.
@@ -172,8 +182,11 @@ impl<E: Ec> Engine<E> {
             suspended: false,
             ours: false,
             unfinished: false,
-            fan2_ctrl: 0,
-            second_fan_cycles: 0,
+            fan2_ctrl: None,
+            fan2_rpm: 0,
+            fan2_changes: 0,
+            last_good: Instant::now(),
+            gave_up: false,
             keep_fault: false,
             previous: None,
             log: vec![],
@@ -221,7 +234,11 @@ impl<E: Ec> Engine<E> {
                 }
             }
             Command::Reload(config) => {
-                self.config = *config;
+                let config = *config;
+                if self.snapshot.read_only || config.manual_level != self.config.manual_level {
+                    self.snapshot.manual_level = config.manual_level;
+                }
+                self.config = config;
                 self.keep_fault = false;
                 if self.snapshot.read_only {
                     self.snapshot.mode = start_mode(&self.config);
@@ -306,6 +323,10 @@ impl<E: Ec> Engine<E> {
 
     /// One control cycle: read everything, then adjust the fan if necessary.
     pub fn tick(&mut self) {
+        self.tick_at(Instant::now());
+    }
+
+    fn tick_at(&mut self, now: Instant) {
         self.snapshot.held = self.held();
         // This must not depend on whether the sensors can be read.
         if self.effective_mode() == Mode::Bios
@@ -315,14 +336,22 @@ impl<E: Ec> Engine<E> {
         }
         let sample = match self.read_sample() {
             Ok(sample) => sample,
-            Err(EcFailure(reason)) => return self.on_read_error(&reason),
+            Err(EcFailure(reason)) => {
+                self.on_read_error(&reason, now);
+                if self.gave_up {
+                    self.forget_readings();
+                }
+                return;
+            }
         };
         self.update_snapshot(sample);
         if self.snapshot.max_temp.is_none() {
             // Taking "no reading" for "cold" would stop the fan on a hot machine.
-            return self.on_read_error("no sensor reports a temperature");
+            return self.on_read_error("no sensor reports a temperature", now);
         }
 
+        self.last_good = now;
+        self.gave_up = false;
         self.snapshot.read_errors = 0;
         self.snapshot.ready = true;
         self.control();
@@ -335,7 +364,15 @@ impl<E: Ec> Engine<E> {
 
     /// Once this has been established, it stays: a fan that is off must not be forgotten.
     fn has_second_fan(&self) -> bool {
-        self.second_fan_cycles >= 3
+        self.fan2_changes >= 3
+    }
+
+    fn note_second_fan(&mut self, ctrl: u8) {
+        let before = self.fan2_ctrl.replace(ctrl);
+        if before.is_some_and(|before| !matches(before, ctrl)) {
+            // Levels are set by us, so one that changes is proof enough.
+            self.fan2_changes = 3;
+        }
     }
 
     fn held(&self) -> bool {
@@ -350,15 +387,15 @@ impl<E: Ec> Engine<E> {
         }
     }
 
-    fn on_read_error(&mut self, reason: &str) {
+    fn on_read_error(&mut self, reason: &str, now: Instant) {
         let errors = self.snapshot.read_errors.saturating_add(1);
         self.snapshot.read_errors = errors;
         self.log(format!("Reading the EC failed ({errors}): {reason}"));
 
-        // The fan must not stay at a fixed level for minutes, whatever the length of a cycle.
-        let in_a_minute = (60 / self.config.cycle_secs.max(1)).max(2) as u32;
-        let limit = self.config.max_read_errors.min(in_a_minute);
-        if errors > limit {
+        // The fan must not stay at a fixed level for minutes, whatever the length of a cycle. A
+        // few errors are needed in any case, as after waking up everything is long ago.
+        let too_long = errors > 2 && now.saturating_duration_since(self.last_good) >= BLIND_TIME;
+        if self.gave_up || errors > self.config.max_read_errors || too_long {
             if self.snapshot.mode != Mode::Bios {
                 self.set_mode(Mode::Bios);
                 self.snapshot.fault = Some(format!(
@@ -368,11 +405,24 @@ impl<E: Ec> Engine<E> {
             } else if self.snapshot.fault.is_none() {
                 self.snapshot.fault = Some(format!("Cannot read the EC: {reason}"));
             }
-            let first = errors == limit + 1;
+            let first = !self.gave_up;
+            self.gave_up = true;
             // From then on, `tick` keeps trying if necessary.
             if !self.snapshot.read_only && first {
                 self.set_fan("Read errors", BIOS);
             }
+        }
+    }
+
+    /// Old values must not look like current ones.
+    fn forget_readings(&mut self) {
+        let snapshot = &mut self.snapshot;
+        snapshot.ready = false;
+        snapshot.max_temp = None;
+        snapshot.max_sensor = None;
+        snapshot.rpm = [0; 2];
+        for sensor in &mut snapshot.sensors {
+            sensor.temp = None;
         }
     }
 
@@ -441,7 +491,7 @@ impl<E: Ec> Engine<E> {
     fn ensure_fan(&mut self, reason: &str, level: u8) -> bool {
         let done = !self.unfinished
             && matches(level, self.snapshot.fan_ctrl)
-            && (!self.has_second_fan() || matches(level, self.fan2_ctrl));
+            && (!self.has_second_fan() || self.fan2_ctrl.is_some_and(|f| matches(level, f)));
         done || self.set_fan(reason, level)
     }
 
@@ -474,7 +524,7 @@ impl<E: Ec> Engine<E> {
                 self.snapshot.fan_ctrl = value;
             }
             if let Ok(value) = second {
-                self.fan2_ctrl = value;
+                self.note_second_fan(value);
             }
             match (first, second) {
                 (Err(EcFailure(error)), _) | (_, Err(EcFailure(error))) => problem = error,
@@ -572,15 +622,16 @@ impl<E: Ec> Engine<E> {
     }
 
     fn update_snapshot(&mut self, sample: Sample) {
-        let config = &self.config;
-        if (1..=MAX_RPM).contains(&sample.rpm[1]) {
-            self.second_fan_cycles = self.second_fan_cycles.saturating_add(1);
-        } else if !self.has_second_fan() {
-            self.second_fan_cycles = 0;
+        self.note_second_fan(sample.fan_ctrl[1]);
+        let rpm = sample.rpm[1];
+        if rpm <= MAX_RPM && rpm != self.fan2_rpm {
+            self.fan2_rpm = rpm;
+            self.fan2_changes = self.fan2_changes.saturating_add(1);
         }
 
+        let config = &self.config;
         let snapshot = &mut self.snapshot;
-        [snapshot.fan_ctrl, self.fan2_ctrl] = sample.fan_ctrl;
+        snapshot.fan_ctrl = sample.fan_ctrl[0];
         for (shown, rpm) in snapshot.rpm.iter_mut().zip(sample.rpm) {
             if rpm <= MAX_RPM {
                 *shown = rpm;
@@ -921,10 +972,18 @@ mod tests {
     #[test]
     fn long_cycles_do_not_wait_for_many_read_errors() {
         let mut e = engine(65, "Cycle=60");
-        e.tick();
+        let start = Instant::now();
+        let at = |minutes| start + Duration::from_secs(60) * minutes;
+        e.tick_at(start);
         e.ec().broken = true;
-        (0..3).for_each(|_| e.tick());
+        e.tick_at(at(100));
+        e.tick_at(at(100));
+        assert_eq!(e.snapshot().mode, Mode::Smart, "may just have woken up");
+        assert_eq!(e.snapshot().max_temp, Some(65));
+        e.tick_at(at(101));
         assert_eq!(e.snapshot().mode, Mode::Bios);
+        assert_eq!(e.snapshot().max_temp, None, "no longer true");
+        assert!(!e.snapshot().ready);
     }
 
     #[test]
@@ -1030,6 +1089,19 @@ mod tests {
         e.ec().regs[0xC0] = 99;
         e.tick();
         assert_eq!(e.snapshot().max_temp, Some(50));
+    }
+
+    #[test]
+    fn reload_applies_the_manual_level() {
+        let mut e = engine(65, "Active=0\nManFanSpeed=3");
+        let reload = |text: &str| Command::Reload(Box::new(Config::parse(text).0));
+        e.handle(reload("Active=3\nManFanSpeed=7"));
+        assert_eq!(tick_at(&mut e, 65), [7, 7]);
+        e.handle(Command::SetManual(5));
+        e.handle(reload("Active=3\nManFanSpeed=7\nCycle=9"));
+        assert_eq!(tick_at(&mut e, 65), [5, 5], "not what was changed");
+        e.handle(reload("Active=3\nManFanSpeed=6"));
+        assert_eq!(tick_at(&mut e, 65), [6, 6]);
     }
 
     #[test]

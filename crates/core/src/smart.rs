@@ -73,7 +73,7 @@ pub fn decide(input: &Input) -> Option<usize> {
 
     // A level still held back by its `hyst_up` must not keep us from the ones below it.
     let needed = |l: &Level| match last {
-        Some(_) if l.fan > baseline => l.temp + l.hyst_up,
+        Some(i) if l.fan > baseline && temp >= levels[i].temp => l.temp + l.hyst_up,
         _ => l.temp,
     };
     let up = levels
@@ -192,6 +192,13 @@ mod tests {
     fn last_of_equal_temperatures_counts() {
         let levels = [Level::new(60, 0), Level::new(60, 4), Level::new(80, 7)];
         assert_eq!(follow(&levels, true, &[80, 60, 60, 59]), [7, 4, 4, 0]);
+    }
+
+    #[test]
+    fn hyst_up_does_not_delay_cooling() {
+        let mut levels = [Level::new(50, 0), Level::new(60, 3), Level::new(90, 64)];
+        levels[1].hyst_up = 5;
+        assert_eq!(follow(&levels, false, &[90, 70, 60, 50]), [64, 64, 3, 0]);
     }
 
     #[test]

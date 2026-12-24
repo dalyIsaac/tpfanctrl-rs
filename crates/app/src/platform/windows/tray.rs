@@ -20,7 +20,7 @@ use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Power::*;
 use windows_sys::Win32::System::SystemServices::GUID_LIDSWITCH_STATE_CHANGE;
-use windows_sys::Win32::UI::HiDpi::{GetDpiForSystem, GetSystemMetricsForDpi};
+use windows_sys::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow, GetSystemMetricsForDpi};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -134,7 +134,7 @@ struct State {
     /// The program is about to end.
     removed: Cell<bool>,
     /// What the icon currently shows, to avoid redrawing it every cycle.
-    drawn: RefCell<Option<(String, Rgb, Rgb)>>,
+    drawn: RefCell<Option<(String, i32, Rgb, Rgb)>>,
     current: RefCell<Option<(Snapshot, Arc<Config>)>>,
     /// Sent when Explorer restarts and has forgotten all icons.
     taskbar_created: u32,
@@ -314,9 +314,10 @@ impl State {
             None => Default::default(),
         };
         let (background, foreground) = icon::colors(&snapshot, &config);
-        let look = (icon::text(&snapshot), background, foreground);
+        let size = icon_size();
+        let look = (icon::text(&snapshot), size, background, foreground);
         if self.drawn.borrow().as_ref() != Some(&look) {
-            let new = draw_icon(&look.0, background, foreground);
+            let new = draw_icon(&look.0, size, background, foreground);
             self.drawn.replace(Some(look));
             let old = self.icon.replace(new);
             self.show_icon(hwnd);
@@ -489,9 +490,20 @@ unsafe fn build_menu(items: &[Item], actions: &mut Vec<Action>) -> HMENU {
     }
 }
 
-fn draw_icon(text: &str, background: Rgb, foreground: Rgb) -> HICON {
-    // SAFETY: no preconditions.
-    let size = unsafe { GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForSystem()) }.max(16);
+/// Depends on the scaling of the display with the taskbar, which can change at any time.
+fn icon_size() -> i32 {
+    // SAFETY: an invalid window is reported as zero.
+    unsafe {
+        let taskbar = FindWindowW(wide("Shell_TrayWnd").as_ptr(), null());
+        let dpi = match GetDpiForWindow(taskbar) {
+            0 => GetDpiForSystem(),
+            dpi => dpi,
+        };
+        GetSystemMetricsForDpi(SM_CXSMICON, dpi).max(16)
+    }
+}
+
+fn draw_icon(text: &str, size: i32, background: Rgb, foreground: Rgb) -> HICON {
     let coverage = text_coverage(text, size);
     let pixels = icon::compose(size as usize, &coverage, background, foreground);
     // With an alpha channel the mask is unused but still required. Rows are padded to 16 bits.
@@ -639,7 +651,7 @@ mod tests {
 
     #[test]
     fn creates_icons() {
-        let icon = draw_icon("72", Rgb(1, 2, 3), Rgb(255, 255, 255));
+        let icon = draw_icon("72", 16, Rgb(1, 2, 3), Rgb(255, 255, 255));
         assert!(!icon.is_null());
         // SAFETY: created above.
         unsafe { DestroyIcon(icon) };

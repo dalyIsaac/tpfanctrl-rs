@@ -79,6 +79,8 @@ pub struct EcBus<P> {
     patience: u8,
     /// `None` if a selection has failed halfway.
     selected_fan: Option<u8>,
+    /// Selecting the second fan has worked before, so it has to work again.
+    keeps_selection: bool,
     /// Whether each fan may be at a level other than the firmware's because of us.
     overridden: [bool; 2],
     /// Whether each fan was told to follow the firmware since, but has not confirmed that yet.
@@ -98,6 +100,7 @@ impl<P: PortIo> EcBus<P> {
             verified: false,
             patience: 1,
             selected_fan: None,
+            keeps_selection: false,
             overridden: [false; 2],
             released: [false; 2],
         }
@@ -170,10 +173,14 @@ impl<P: PortIo> EcBus<P> {
     fn select_fan(&mut self, fan: u8) -> Result<(), EcError> {
         self.selected_fan = None;
         for attempt in 0..4 {
+            if attempt >= 2 {
+                self.io.sleep_ms(10); // in case the EC is slow to show the change
+            }
             let current = self.read(reg::FAN_SELECT)?;
             if current & 1 == fan {
                 if self.read(reg::FAN_SELECT)? & 1 == fan {
                     self.selected_fan = Some(fan);
+                    self.keeps_selection |= fan == 1;
                     return Ok(());
                 }
             } else if attempt < 3 {
@@ -181,7 +188,7 @@ impl<P: PortIo> EcBus<P> {
                 self.write_raw(reg::FAN_SELECT, current & !1 | fan)?;
             }
         }
-        if fan == 1 && !self.overridden[1] {
+        if fan == 1 && !self.keeps_selection {
             // Some models with one fan do not keep the bit. What is meant for the second fan then
             // goes to the first, which does no harm.
             self.selected_fan = Some(0);
@@ -202,11 +209,9 @@ impl<P: PortIo> EcBus<P> {
             let [second, first] = [1, 0].map(|fan| self.restore_fan(fan));
             result = match (first, second) {
                 (Ok(true), Ok(true)) => return Ok(()),
-                // Models with one fan may report anything for the second.
-                (Ok(true), Ok(false)) if attempt == 4 => {
-                    self.overridden[1] = false;
-                    return Ok(());
-                }
+                // Models with one fan may report anything for the second. As far as we know it is
+                // still overridden, though.
+                (Ok(true), Ok(false)) if attempt == 4 => return Ok(()),
                 (Err(error), _) | (_, Err(error)) => Err(error),
                 _ => Err(EcError::Ignored),
             };
@@ -218,7 +223,7 @@ impl<P: PortIo> EcBus<P> {
     fn restore_fan(&mut self, fan: u8) -> Result<bool, EcError> {
         self.write(reg::FAN_SELECT, fan)?;
         self.write(reg::FAN, FAN_BIOS)?;
-        Ok(self.read(reg::FAN)? & FAN_BIOS != 0)
+        Ok(self.read(reg::FAN)? & FAN_BIOS != 0 && self.selected_fan == Some(fan))
     }
 
     /// Reads 16 bytes through the two-way registers used by some older models (`UseTWR=1`).
@@ -411,6 +416,7 @@ mod tests {
                     }
                     status
                 }
+                Some(false) if self.obf_polls > 0 => 0xEE, // the previous byte
                 Some(false) => self.output.take().unwrap_or(0xEE),
                 None => 0xFF,
             })
@@ -540,6 +546,16 @@ mod tests {
         assert!(ec.is_overridden(), "not confirmed yet");
         ec.read(reg::FAN).unwrap();
         assert!(!ec.is_overridden());
+    }
+
+    #[test]
+    fn only_a_fan_we_have_released_can_confirm_that() {
+        let mut ec = EcBus::new(FakeEc::new(true, true));
+        ec.write(reg::FAN, 3).unwrap();
+        // Something else has changed the level, or the reading is wrong.
+        ec.io().regs[usize::from(reg::FAN)] = FAN_BIOS;
+        ec.read(reg::FAN).unwrap();
+        assert!(ec.is_overridden());
     }
 
     #[test]

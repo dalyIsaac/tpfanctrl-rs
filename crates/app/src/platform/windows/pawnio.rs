@@ -45,10 +45,15 @@ const IOCTL_EXECUTE_FN: u32 = ctl(0x841);
 /// Function names are padded with zeros to this length; 64-bit arguments follow.
 const FN_NAME_LENGTH: usize = 32;
 
+const NOT_ELEVATED: &str = "Administrator rights are required. Exit tpfanctrl, start it again, and \
+                            allow it to make changes.";
 const NOT_INSTALLED: &str = "The PawnIO driver is not installed. Get it from https://pawnio.eu, \
                              or run: winget install namazso.PawnIO";
 
 pub fn open_ec(force: bool) -> Result<BoxedEc, String> {
+    if !super::system::is_elevated() {
+        return Err(NOT_ELEVATED.into());
+    }
     if !force {
         check_machine()?;
     }
@@ -59,6 +64,9 @@ pub fn open_ec(force: bool) -> Result<BoxedEc, String> {
         Mutexes::create(),
     )))
 }
+
+/// The program reports at least every 60 seconds, plus the time that a cycle takes.
+const PATIENCE: Duration = Duration::from_secs(180);
 
 fn spawn_watchdog() -> io::Result<Box<dyn Write + Send>> {
     let mut child = Command::new(std::env::current_exe()?)
@@ -74,7 +82,7 @@ fn spawn_watchdog() -> io::Result<Box<dyn Write + Send>> {
 
 /// The second process; see [`watchdog`]. Returns false if it could not hand the fan back.
 pub fn run_watchdog() -> bool {
-    if !watchdog::wait(io::stdin()) {
+    if !watchdog::watch(io::stdin(), PATIENCE, hand_back_after_crash) {
         return true;
     }
     let give_up = Instant::now() + Duration::from_secs(300);
@@ -164,7 +172,7 @@ impl Device {
             })
             .map_err(|code| match code {
                 ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => NOT_INSTALLED.into(),
-                ERROR_ACCESS_DENIED => "Administrator rights are required".into(),
+                ERROR_ACCESS_DENIED => NOT_ELEVATED.into(),
                 code => format!("Cannot open the PawnIO driver: {}", os_error(code)),
             })
     }

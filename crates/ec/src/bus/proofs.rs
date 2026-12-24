@@ -125,6 +125,7 @@ fn any_bus(failures: u8, lost_writes: u8) -> EcBus<Model> {
     bus.verified = kani::any();
     bus.patience = kani::any();
     bus.selected_fan = kani::any();
+    bus.keeps_selection = kani::any();
     bus.overridden = kani::any();
     bus.released = kani::any();
     kani::assume(invariant(&bus));
@@ -137,7 +138,9 @@ fn invariant(bus: &EcBus<Model>) -> bool {
     let selection = bus.selected_fan.is_none_or(|fan| fan == bus.io.select & 1);
     // `ours` says what we did, `fans` what the level is now.
     let consistent = |fan: usize| !bus.io.ours[fan] || bus.io.fans[fan] & FAN_BIOS == 0;
-    known(0) && known(1) && selection && consistent(0) && consistent(1)
+    // Otherwise the second fan could not have been set.
+    let second = bus.keeps_selection || !bus.overridden[1] && bus.selected_fan != Some(1);
+    second && known(0) && known(1) && selection && consistent(0) && consistent(1)
 }
 
 #[kani::proof]
@@ -210,10 +213,9 @@ fn success_of_a_write_means_the_right_fan() {
 #[kani::unwind(6)]
 fn a_confirmed_hand_back_is_real() {
     let mut bus = any_bus(0, 4);
-    kani::assume(bus.io.keeps_selection);
     let fan: u8 = kani::any();
     kani::assume(fan <= 1);
-    if bus.restore_fan(fan) == Ok(true) && bus.selected_fan == Some(fan) {
+    if bus.restore_fan(fan) == Ok(true) {
         assert!(bus.io.fans[usize::from(fan)] & FAN_BIOS != 0);
         assert!(!bus.overridden[usize::from(fan)]);
     }

@@ -74,7 +74,9 @@ fn run(args: Args) {
     let config_path = args
         .config
         .unwrap_or_else(|| exe_dir.join(config::FILE_NAME));
-    let (config, log) = controller::load_config(&config_path).unwrap_or_else(|error| {
+    let loaded = controller::load_config(&config_path);
+    let config_error = loaded.as_ref().err().cloned();
+    let (config, log) = loaded.unwrap_or_else(|error| {
         // The file may well say that the fan is not to be touched.
         let config = Config {
             active: 0,
@@ -102,6 +104,7 @@ fn run(args: Args) {
             config_path,
             log_dir: exe_dir,
             config,
+            config_error,
             log,
             start_delay,
             open_ec: move || {
