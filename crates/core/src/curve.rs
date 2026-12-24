@@ -310,7 +310,7 @@ fn temp_for_file(unit: Unit, celsius: i32) -> i32 {
 }
 
 /// Like [`temp_for_file`], for a temperature difference.
-fn delta_for_file(unit: Unit, celsius: i32) -> i32 {
+pub fn delta_for_file(unit: Unit, celsius: i32) -> i32 {
     let guess = match unit {
         Unit::Celsius => celsius,
         Unit::Fahrenheit => celsius.saturating_mul(9) / 5,
@@ -1025,6 +1025,7 @@ mod tests {
         );
         check_warnings(&[(50, 64), (60, 7)], &["The fan gets slower at 60 °C."]);
         check_warnings(&[(50, 7), (60, 64)], &[]);
+        check_warnings(&[(50, 0), (60, 7), (70, 7)], &[]);
         check_warnings(&[(50, BIOS), (60, 7)], &[]);
         check_warnings(
             &[(50, 7), (60, BIOS), (70, 6), (80, 7)],

@@ -90,7 +90,6 @@ fn is_never_too_slow() {
 fn settles_at_once() {
     let levels = any_levels();
     let levels = &levels[..any_length()];
-    kani::assume(levels.iter().all(|level| level.fan <= 7));
     kani::assume(levels.windows(2).all(|pair| pair[0].fan <= pair[1].fan));
     let (last, current) = any_state(levels);
     let mut input = Input {

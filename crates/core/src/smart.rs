@@ -71,9 +71,12 @@ pub fn decide(input: &Input) -> Option<usize> {
         last.is_none() || (current > 7 && !(current == FULL_SPEED && full_speed_is_normal));
     let baseline = if restart { 0 } else { current };
 
-    // A level still held back by its `hyst_up` must not keep us from the ones below it.
+    // A level still held back by its `hyst_up` must not keep us from the ones below it. The one in
+    // use is not held back, even if it is recalculated from the bottom.
     let needed = |l: &Level| match last {
-        Some(i) if l.fan > baseline && temp >= levels[i].temp => l.temp + l.hyst_up,
+        Some(i) if l.fan > baseline && l.fan != current && temp >= levels[i].temp => {
+            l.temp + l.hyst_up
+        }
         _ => l.temp,
     };
     let up = levels

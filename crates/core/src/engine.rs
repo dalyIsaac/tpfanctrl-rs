@@ -287,19 +287,11 @@ impl<E: Ec> Engine<E> {
             return;
         }
         self.curve_changed = true;
-        let current = self.snapshot.fan_ctrl;
-        self.last_level = self.last_level.and_then(|index| {
-            let last = old.get(index).filter(|l| matches(l.fan, current))?;
-            let same_fan = (0..new.len()).filter(|&i| new[i].fan == last.fan);
-            Some(
-                match same_fan.min_by_key(|&i| new[i].temp.abs_diff(last.temp)) {
-                    Some(index) => index,
-                    // The step itself has got another fan level.
-                    None if new.len() == old.len() => index,
-                    // It has gone, so fall back to the one below.
-                    None => new.iter().rposition(|l| l.temp <= last.temp).unwrap_or(0),
-                },
-            )
+        self.last_level = self.last_level.and_then(|last| {
+            let last = old.get(last)?;
+            // Without a step for this fan level, it has probably got another one.
+            let distance = |i: &usize| (new[*i].fan != last.fan, new[*i].temp.abs_diff(last.temp));
+            (0..new.len()).min_by_key(distance)
         });
     }
 
@@ -1285,6 +1277,14 @@ mod tests {
             (65, 55, "Level=50 0\nLevel=60 4\nLevel=70 5\nLevel=80 7", 4),
             (75, 62, "Level=50 0\nLevel=60 3\nLevel=70 6\nLevel=80 7", 6),
             (65, 55, "Level=50 0\nLevel=61 2\nLevel=70 5\nLevel=80 7", 2),
+            // Others change, too.
+            (
+                65,
+                55,
+                "Level=50 0\nLevel=61 4\nLevel=70 5\nLevel=75 6\nLevel=80 7",
+                4,
+            ),
+            (65, 55, "Level=40 0\nLevel=50 0\nLevel=60 4\nLevel=70 7", 4),
             // Without the step, nothing keeps the fan running.
             (65, 55, "Level=50 0\nLevel=70 5\nLevel=80 7", 0),
         ] {
@@ -1306,6 +1306,74 @@ mod tests {
         reload(&mut e, COOLING);
         assert_eq!(e.snapshot().profile, 0);
         assert_eq!(tick_at(&mut e, 68), [7, 7]);
+    }
+
+    #[test]
+    fn reload_keeps_the_position_until_the_curve_has_taken_effect() {
+        for (is_refused, new, fan) in [
+            (false, "Level=60 3", 3),
+            (false, "Level=60 5", 5),
+            (true, "Level=60 3", 3),
+            (true, "Level=60 5", 5),
+        ] {
+            let curve = |step| format!("Level=50 0\n{step}\nLevel=80 7");
+            let mut e = Engine::new(Fake::new(65), Config::parse(&curve("Level=60 3")).0);
+            tick_at(&mut e, 65);
+            tick_at(&mut e, 55);
+            reload(&mut e, &curve("Level=60 4"));
+            if is_refused {
+                e.ec().reject_writes = true;
+                assert_eq!(tick_at(&mut e, 55), [3, 3]);
+                e.ec().reject_writes = false;
+            }
+            reload(&mut e, &curve(new));
+            assert_eq!(tick_at(&mut e, 55), [fan; 2], "{is_refused} {new}");
+        }
+    }
+
+    #[test]
+    fn hysteresis_counts_again_after_a_reload() {
+        let mut e = engine(65, "");
+        tick_at(&mut e, 65);
+        reload(&mut e, "Level=50 0\nLevel=60 3\nLevel=70 7 5");
+        assert_eq!(tick_at(&mut e, 65), [3, 3]);
+        assert_eq!(tick_at(&mut e, 74), [3, 3]);
+        assert_eq!(tick_at(&mut e, 75), [7, 7]);
+    }
+
+    /// The EC may have accepted a level although it has not confirmed that.
+    #[test]
+    fn an_unconfirmed_level_is_handed_back() {
+        let mut e = engine(65, "");
+        e.ec().reject_writes = true;
+        e.tick();
+        reload(&mut e, "Active=0");
+        e.ec().reject_writes = false;
+        e.ec().fans = [3, 3];
+        e.shut_down();
+        assert_eq!(e.ec().fans, [BIOS, BIOS]);
+    }
+
+    #[test]
+    fn a_step_with_hysteresis_does_not_flap() {
+        for (config, fan) in [
+            ("Level=50 0\nLevel=80 7\nLevel=92 128 3", BIOS),
+            (
+                "Level=50 0\nLevel=80 7\nLevel=92 64 3\nLev64Norm=0",
+                smart::FULL_SPEED,
+            ),
+            (
+                "Level=50 0\nLevel=80 7\nLevel=92 64 3\nLev64Norm=1",
+                smart::FULL_SPEED,
+            ),
+        ] {
+            let mut e = Engine::new(Fake::new(85), Config::parse(config).0);
+            tick_at(&mut e, 85);
+            assert_eq!(tick_at(&mut e, 94), [7, 7], "{config}");
+            for temp in [95, 94, 95, 92, 93] {
+                assert_eq!(tick_at(&mut e, temp), [fan; 2], "{config}, {temp}");
+            }
+        }
     }
 
     #[test]

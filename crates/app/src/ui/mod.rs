@@ -16,8 +16,9 @@ use futures_channel::mpsc::{UnboundedReceiver, UnboundedSender};
 use futures_util::StreamExt;
 use gpui::{
     AnyElement, App, Bounds, ClickEvent, Context, Div, ElementId, FocusHandle, FontWeight,
-    KeyDownEvent, MouseMoveEvent, Pixels, QuitMode, ScrollHandle, SharedString, Stateful, Task,
-    TitlebarOptions, Window, WindowBounds, WindowOptions, div, prelude::*, px, relative, size,
+    KeyDownEvent, MouseDownEvent, MouseMoveEvent, Pixels, QuitMode, ScrollHandle, SharedString,
+    Stateful, Task, TitlebarOptions, Window, WindowBounds, WindowOptions, div, prelude::*, px,
+    relative, size,
 };
 use tpfan_core::smart::{self, FULL_SPEED};
 use tpfan_core::{Command, Mode, SensorReading, tray};
@@ -124,27 +125,12 @@ pub fn run(options: Options, controller: Sender<Msg>, mut events: UnboundedRecei
             while let Some(event) = events.next().await {
                 let handled = match event {
                     UiEvent::Exited => break,
-                    UiEvent::Update(update) => {
-                        window.update(cx, |view, _, cx| view.update(update, cx))
-                    }
-                    UiEvent::Exit(received) => {
-                        let _ = received.try_send(());
-                        window.update(cx, |view, window, cx| {
-                            if !view.exit(cx) {
-                                platform::show_window(window);
-                            }
-                        })
-                    }
-                    UiEvent::ShowWindow => window.update(cx, |view, window, cx| {
-                        view.forget_question(cx);
-                        platform::show_window(window);
-                    }),
-                    UiEvent::ToggleWindow => window.update(cx, |view, window, cx| {
-                        view.forget_question(cx);
-                        if platform::is_window_visible(window) {
-                            platform::hide_window(window);
-                        } else {
-                            platform::show_window(window);
+                    event => window.update(cx, |view, window, cx| {
+                        let is_visible = platform::is_window_visible(window);
+                        match view.handle(event, is_visible, cx) {
+                            Some(true) => platform::show_window(window),
+                            Some(false) => platform::hide_window(window),
+                            None => {}
                         }
                     }),
                 };
@@ -175,6 +161,9 @@ struct MainView {
     note: Option<(SharedString, Task<()>)>,
     /// The focus returns there after editing.
     edit_button: FocusHandle,
+    /// The last click has opened or closed the editor. If it was the first one of a double-click,
+    /// the second one must not have an effect on what is there now.
+    ignore_repeated_clicks: bool,
 }
 
 impl MainView {
@@ -214,6 +203,7 @@ impl MainView {
             editor: None,
             note: None,
             edit_button: cx.focus_handle().tab_index(0).tab_stop(true),
+            ignore_repeated_clicks: false,
         }
     }
 
@@ -231,6 +221,29 @@ impl MainView {
         self.current = Some(update);
         self.follow_config(cx);
         cx.notify();
+    }
+
+    /// Returns whether to show or hide the window.
+    fn handle(&mut self, event: UiEvent, is_visible: bool, cx: &mut Context<Self>) -> Option<bool> {
+        match event {
+            UiEvent::Update(update) => {
+                self.update(update, cx);
+                None
+            }
+            UiEvent::Exit(received) => {
+                let _ = received.try_send(());
+                (!self.exit(cx)).then_some(true)
+            }
+            UiEvent::ShowWindow => {
+                self.forget_question(cx);
+                Some(true)
+            }
+            UiEvent::ToggleWindow => {
+                self.forget_question(cx);
+                Some(!is_visible)
+            }
+            UiEvent::Exited => None,
+        }
     }
 
     fn send(&self, message: Msg) {
@@ -254,7 +267,14 @@ impl MainView {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child("tpfanctrl"),
             )
-            .child(div().flex_1().text_color(theme.muted).child(status))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(theme.muted)
+                    .child(status),
+            )
             .child(
                 button("edit", "Edit configuration", theme)
                     .on_click(cx.listener(|this, _, _, _| platform::open_file(&this.config_path))),
@@ -542,6 +562,9 @@ impl MainView {
                     })
                     .px_3()
                     .py_1()
+                    // Profiles can have long names.
+                    .max_w(px(200.0))
+                    .truncate()
                     .rounded_md()
                     .border_1()
                     .border_color(gpui::transparent_black())
@@ -699,11 +722,8 @@ impl MainView {
                             .track_focus(&self.edit_button)
                             // The caption stays in line with the one of the sensors.
                             .my(px(-8.0))
-                            .on_click(cx.listener(|this, event, window, cx| {
-                                // "Save" was here a moment ago.
-                                if !is_repeated(event) {
-                                    this.edit_curve(window, cx);
-                                }
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.edit_curve(window, cx);
                             }))
                     })),
             )
@@ -759,6 +779,13 @@ impl Render for MainView {
                     window.focus_prev(cx);
                 } else if stroke.key == "tab" {
                     window.focus_next(cx);
+                }
+            }))
+            .capture_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                if event.click_count == 1 {
+                    this.ignore_repeated_clicks = false;
+                } else if this.ignore_repeated_clicks {
+                    cx.stop_propagation();
                 }
             }))
             .size_full()
@@ -921,8 +948,8 @@ fn duration(seconds: usize) -> String {
 mod tests {
     use super::*;
     use gpui::{
-        KeyUpEvent, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent,
-        TestAppContext, VisualTestContext, WindowHandle,
+        KeyUpEvent, Keystroke, Modifiers, MouseButton, MouseUpEvent, TestAppContext,
+        VisualTestContext, WindowHandle,
     };
     use std::sync::mpsc::{Receiver, channel};
     use tpfan_core::sim::SimEc;
@@ -1172,6 +1199,24 @@ mod tests {
         drop(events);
         request_exit(&to_ui, to_controller);
         assert!(shutdown(messages.recv_timeout(EXIT_TIMEOUT * 30)));
+    }
+
+    #[gpui::test]
+    fn long_profile_names_do_not_push_buttons_out(cx: &mut TestAppContext) {
+        let name = "Long name ".repeat(12);
+        let config = format!("Active=2\nMenuLabelSM1={name}/\nLevel2=40 1\nMenuLabelSM2={name}/");
+        let (_, _messages, mut cx) = open(cx, update_with(&config));
+        for width in [720.0, 860.0] {
+            cx.simulate_resize(size(px(width), px(700.0)));
+            cx.run_until_parked();
+            for part in ["Edit configuration", "Exit", "mode-BIOS", "mode-Manual"] {
+                let bounds = cx.debug_bounds(part).unwrap();
+                assert!(
+                    bounds.right() <= px(width) && bounds.left() >= px(0.0),
+                    "{part}"
+                );
+            }
+        }
     }
 
     #[gpui::test]

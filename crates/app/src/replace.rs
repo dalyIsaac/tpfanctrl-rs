@@ -46,11 +46,19 @@ pub fn recover(path: &Path) -> io::Result<bool> {
 
 /// The file that a link refers to, even if that is missing, or `path` itself.
 pub fn resolve(path: &Path) -> PathBuf {
-    fs::canonicalize(path).unwrap_or_else(|_| match fs::read_link(path) {
+    if let Ok(path) = fs::canonicalize(path) {
+        return path;
+    }
+    let mut path = path.to_path_buf();
+    // Links can refer to each other in a circle.
+    for _ in 0..32 {
+        let Ok(target) = fs::read_link(&path) else {
+            break;
+        };
         // An absolute target replaces the directory.
-        Ok(target) => path.parent().unwrap_or(Path::new("")).join(target),
-        Err(_) => path.into(),
-    })
+        path = path.parent().unwrap_or(Path::new("")).join(target);
+    }
+    path
 }
 
 /// `replace` puts its first argument in the place of the second. It may move that to the third.
@@ -330,8 +338,11 @@ mod tests {
         let link = f.dir.join("link.ini");
         std::os::unix::fs::symlink("a.ini", &link).unwrap();
         assert_eq!(resolve(&link), fs::canonicalize(&f.file).unwrap());
+        let second = f.dir.join("second.ini");
+        std::os::unix::fs::symlink("link.ini", &second).unwrap();
         fs::remove_file(&f.file).unwrap();
         assert_eq!(resolve(&link), f.file);
+        assert_eq!(resolve(&second), f.file);
         assert_eq!(resolve(&f.file), f.file);
     }
 

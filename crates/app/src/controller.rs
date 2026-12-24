@@ -714,6 +714,21 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_crash_while_saving_through_a_link_does_not_lose_the_file() {
+        let dir = temp_dir();
+        let (path, link) = (dir.join("test.ini"), dir.join("link.ini"));
+        std::os::unix::fs::symlink("test.ini", &link).unwrap();
+        fs::write(dir.join("test.ini.tmp-old"), "Level=30 1\n").unwrap();
+        let (config, notes) = load_config(&link).unwrap();
+        assert_eq!(config.profiles[0].levels, OLD);
+        assert!(notes.iter().any(|n| n.starts_with("Restored")), "{notes:?}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "Level=30 1\n");
+        assert_eq!(load_config(&link).unwrap().1, Vec::<String>::new());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn saves_without_a_driver() {
         let f = start("Cycle=60\nLevel=30 1\n", 1);

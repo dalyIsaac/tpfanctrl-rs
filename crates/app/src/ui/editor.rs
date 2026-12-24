@@ -3,7 +3,7 @@
 use futures_channel::oneshot;
 use gpui::{Entity, MouseButton, MouseDownEvent, MouseUpEvent, Point};
 use tpfan_core::Config;
-use tpfan_core::curve::{Draft, MAX_LEVELS, Problem};
+use tpfan_core::curve::{Draft, MAX_LEVELS, Problem, delta_for_file};
 use tpfan_core::smart::Level;
 use tpfan_core::units::Unit;
 
@@ -190,8 +190,8 @@ fn change_hyst_down(draft: &mut Draft, index: usize, by: i32) {
 }
 
 fn format_difference(unit: Unit, celsius: i32) -> String {
-    let value = unit.from_celsius(celsius) - unit.from_celsius(0);
-    format!("{value} {}", unit.symbol())
+    // As it is or would be in the file.
+    format!("{} {}", delta_for_file(unit, celsius), unit.symbol())
 }
 
 impl MainView {
@@ -205,6 +205,7 @@ impl MainView {
             window.focus(&editor.steps[0], cx);
             self.hover = None;
             self.editor = Some(editor);
+            self.ignore_repeated_clicks = true;
             cx.notify();
         }
     }
@@ -215,6 +216,7 @@ impl MainView {
 
     fn close_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.editor = None;
+        self.ignore_repeated_clicks = true;
         window.focus(&self.edit_button, cx);
         cx.notify();
     }
@@ -1940,5 +1942,111 @@ mod tests {
         press(&mut f.cx, "right");
         assert_eq!(f.curve()[0].0, 51);
         assert_eq!(format_difference(Unit::Fahrenheit, 5), "9 °F");
+
+        // Conversions round, which must not show.
+        let mut f = edit(cx, "Active=2\nLevel=122 3 4 6\nLevel=140 5\n");
+        assert!(f.shown("Later when heating: 4 °F"));
+        assert!(f.shown("Later when cooling: 6 °F"));
+    }
+
+    #[gpui::test]
+    fn the_second_click_does_not_hit_what_appears(cx: &mut TestAppContext) {
+        for (height, manual) in [(472.0, true), (592.0, false), (700.0, false)] {
+            let config =
+                TWO_PROFILES.replace("Active=2", if manual { "Active=3" } else { "Active=2" });
+            let (window, messages, visual) = open(cx, update_with(&config));
+            let mut f = Fixture {
+                window,
+                messages,
+                cx: visual,
+            };
+            // Every place that a button can be at, and every one that can appear there.
+            for x in (0..86).map(|x| px(x as f32 * 10.0)) {
+                f.cx.simulate_resize(size(px(860.0), px(height)));
+                f.cx.run_until_parked();
+                for button in ["Edit curve", "Cancel"] {
+                    let bounds = f.cx.debug_bounds(button).unwrap();
+                    let at = Point::new(x, bounds.center().y);
+                    if !bounds.contains(&at) {
+                        click(&mut f.cx, button);
+                        continue;
+                    }
+                    f.double_click(at);
+                    let changed =
+                        f.with(|view| view.editor.as_ref().is_some_and(|e| e.draft.is_changed()));
+                    assert!(!changed, "{button} at {x:?}, {height}");
+                    assert_eq!(f.is_open(), button == "Edit curve");
+                }
+                assert!(f.messages.try_recv().is_err(), "{x:?}, {height}");
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn events_from_the_tray(cx: &mut TestAppContext) {
+        let mut f = edit(cx, TWO_PROFILES);
+        press(&mut f.cx, "right");
+        let handle = |f: &mut Fixture, event, is_visible| {
+            let window = f.window;
+            window
+                .update(&mut f.cx, |view, _, cx| view.handle(event, is_visible, cx))
+                .unwrap()
+        };
+        let exit = |f: &mut Fixture| {
+            let (received, answer) = sync_channel(1);
+            let shown = handle(f, UiEvent::Exit(received), false);
+            answer.try_recv().expect("the program would end regardless");
+            shown
+        };
+        assert_eq!(exit(&mut f), Some(true), "to show the question");
+        for (event, is_visible) in [
+            (UiEvent::ToggleWindow, true),
+            (UiEvent::ToggleWindow, false),
+            (UiEvent::ShowWindow, true),
+            (UiEvent::ShowWindow, false),
+        ] {
+            let is_toggle = matches!(event, UiEvent::ToggleWindow);
+            let shown = handle(&mut f, event, is_visible);
+            assert_eq!(shown, Some(!(is_toggle && is_visible)));
+            assert_eq!(exit(&mut f), Some(true), "the question is forgotten");
+        }
+        assert!(f.messages.try_recv().is_err());
+        assert_eq!(
+            handle(&mut f, UiEvent::Update(update_with(TWO_PROFILES)), true),
+            None
+        );
+        assert_eq!(exit(&mut f), None);
+        assert!(matches!(f.messages.try_recv(), Ok(Msg::Shutdown(None))));
+    }
+
+    #[gpui::test]
+    fn saves_the_second_profile(cx: &mut TestAppContext) {
+        let mut update = update_with(TWO_PROFILES);
+        update.snapshot.profile = 1;
+        let (window, messages, visual) = open(cx, update);
+        let mut f = Fixture {
+            window,
+            messages,
+            cx: visual,
+        };
+        click(&mut f.cx, "Edit curve");
+        press(&mut f.cx, "right");
+        let request = f.save();
+        assert_eq!(request.profile, 1);
+        assert_eq!(request.levels[0], Level::new(41, 1));
+    }
+
+    #[gpui::test]
+    fn the_mouse_changes_nothing_while_saving(cx: &mut TestAppContext) {
+        let mut f = edit(cx, TWO_PROFILES);
+        press(&mut f.cx, "right");
+        let (from, to) = (f.at(60, 3), f.at(65, 4));
+        let _request = f.save();
+        let before = f.curve();
+        f.mouse_down(from);
+        f.drag_to(to);
+        f.mouse_up(to);
+        f.double_click(to);
+        assert_eq!(f.curve(), before);
     }
 }
