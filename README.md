@@ -26,6 +26,19 @@ To look around without a ThinkPad or the driver, run `tpfanctrl.exe --demo`.
 
 ## Installing
 
+Extract the release to any folder and run this in it:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\setup.ps1 -Startup
+```
+
+It asks for administrator rights, installs PawnIO with winget if it is missing, copies the program to
+`C:\Program Files\tpfanctrl` and starts it. Leave out `-Startup` if it should not start at logon. To
+update, do the same with the new release; your `TPFanControl.ini` is kept. To remove the program and
+its settings, use `-Uninstall` instead. If you have used TPFanCtrl2, do step 3 below first.
+
+### By hand
+
 1. Install PawnIO from [pawnio.eu](https://pawnio.eu), or with
 
    ```powershell
