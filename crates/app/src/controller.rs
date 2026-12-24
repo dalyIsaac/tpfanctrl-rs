@@ -188,7 +188,8 @@ where
                     Ok(Msg::Shutdown(ack)) => break 'main ack,
                     Err(RecvTimeoutError::Disconnected) => break 'main None,
                     Err(RecvTimeoutError::Timeout) => break,
-                    Ok(Msg::Retry) => {}
+                    // Asked for, so answer even if the error is the same.
+                    Ok(Msg::Retry) => last_error = None,
                     Ok(Msg::ReloadConfig) => match load_config(&self.config_path) {
                         Ok((config, warnings)) => {
                             self.log.extend(warnings);

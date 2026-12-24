@@ -139,7 +139,9 @@ mod tests {
 
     fn smart() -> Engine<SimEc> {
         let (config, _) = Config::parse(include_str!("../../../TPFanControl.ini"));
-        Engine::new(SimEc::default(), config)
+        let mut engine = Engine::new(SimEc::default(), config);
+        engine.handle(crate::Command::SetProfile(0));
+        engine
     }
 
     #[test]

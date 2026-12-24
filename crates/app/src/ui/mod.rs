@@ -151,6 +151,9 @@ impl MainView {
             .detach();
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
+        // For example when "Try again" succeeds, which removes the button.
+        cx.on_focus_lost(window, |this, window, cx| window.focus(&this.focus, cx))
+            .detach();
         Self {
             focus,
             controller,
@@ -877,6 +880,22 @@ mod tests {
         assert_eq!(command(&messages), Some(Command::SetMode(Mode::Bios)));
         press(&mut cx, "shift-tab enter");
         assert!(matches!(messages.try_recv(), Ok(Msg::Shutdown(None))));
+    }
+
+    #[gpui::test]
+    fn keyboard_works_after_the_focused_button_has_gone(cx: &mut TestAppContext) {
+        let mut update = update_with("");
+        update.disconnected = true;
+        update.snapshot.fault = Some("no driver".into());
+        let (window, messages, mut visual) = open(cx, update);
+        press(&mut visual, "tab tab tab tab enter");
+        assert!(matches!(messages.try_recv(), Ok(Msg::Retry)));
+        window
+            .update(cx, |view, _, cx| view.update(update_with(""), cx))
+            .unwrap();
+        visual.run_until_parked();
+        press(&mut visual, "tab tab enter");
+        assert!(matches!(messages.try_recv(), Ok(Msg::ReloadConfig)));
     }
 
     #[gpui::test]

@@ -160,7 +160,7 @@ pub struct Engine<E> {
     /// The fan has been handed back because reading fails.
     gave_up: bool,
     /// Do not clear the fault before the user changes something.
-    keep_fault: bool,
+    kept_fault: Option<String>,
     /// Effective mode in the previous cycle.
     previous: Option<Mode>,
     log: Vec<String>,
@@ -187,7 +187,7 @@ impl<E: Ec> Engine<E> {
             fan2_changes: 0,
             last_good: Instant::now(),
             gave_up: false,
-            keep_fault: false,
+            kept_fault: None,
             previous: None,
             log: vec![],
             beep: false,
@@ -220,6 +220,20 @@ impl<E: Ec> Engine<E> {
 
     /// Applies a command. It takes effect with the next [`tick`](Self::tick).
     pub fn handle(&mut self, command: Command) {
+        self.handle_at(command, Instant::now());
+    }
+
+    fn handle_at(&mut self, command: Command, now: Instant) {
+        let was_held = self.held();
+        self.apply(command);
+        if was_held && !self.held() {
+            // The firmware was in control, so nothing has gone wrong yet.
+            self.last_good = now;
+            self.snapshot.read_errors = 0;
+        }
+    }
+
+    fn apply(&mut self, command: Command) {
         match command {
             Command::Lid { closed } => {
                 if self.lid_closed != closed {
@@ -239,7 +253,7 @@ impl<E: Ec> Engine<E> {
                     self.snapshot.manual_level = config.manual_level;
                 }
                 self.config = config;
-                self.keep_fault = false;
+                self.kept_fault = None;
                 if self.snapshot.read_only {
                     self.snapshot.mode = start_mode(&self.config);
                 }
@@ -251,7 +265,7 @@ impl<E: Ec> Engine<E> {
                 self.log("Ignored: Active=0 only allows monitoring");
             }
             command => {
-                self.keep_fault = false;
+                self.kept_fault = None;
                 self.change_mode(command);
             }
         }
@@ -375,6 +389,15 @@ impl<E: Ec> Engine<E> {
         }
     }
 
+    /// Takes two readings, as a single one can be wrong.
+    fn note_second_speed(&mut self, first: u16, second: u16) {
+        let changed = |rpm| rpm <= MAX_RPM && rpm != self.fan2_rpm;
+        if changed(first) && changed(second) {
+            self.fan2_rpm = second;
+            self.fan2_changes = self.fan2_changes.saturating_add(1);
+        }
+    }
+
     fn held(&self) -> bool {
         self.lid_closed || self.suspended
     }
@@ -393,15 +416,15 @@ impl<E: Ec> Engine<E> {
         self.log(format!("Reading the EC failed ({errors}): {reason}"));
 
         // The fan must not stay at a fixed level for minutes, whatever the length of a cycle. A
-        // few errors are needed in any case, as after waking up everything is long ago.
+        // few errors are needed in any case, as Windows may not have told us that it slept.
         let too_long = errors > 2 && now.saturating_duration_since(self.last_good) >= BLIND_TIME;
         if self.gave_up || errors > self.config.max_read_errors || too_long {
             if self.snapshot.mode != Mode::Bios {
                 self.set_mode(Mode::Bios);
-                self.snapshot.fault = Some(format!(
+                self.kept_fault = Some(format!(
                     "Switched to BIOS mode after {errors} read errors: {reason}"
                 ));
-                self.keep_fault = true;
+                self.snapshot.fault.clone_from(&self.kept_fault);
             } else if self.snapshot.fault.is_none() {
                 self.snapshot.fault = Some(format!("Cannot read the EC: {reason}"));
             }
@@ -441,8 +464,10 @@ impl<E: Ec> Engine<E> {
             // Write even if the fan already has the right level: only then it is ours to guard.
             self.unfinished |= mode != Mode::Bios;
         }
+        const REFUSED: &str = "The EC did not accept the fan level";
         if self.snapshot.read_only {
-            self.snapshot.fault = None;
+            // Our level can still be there if handing back has failed.
+            self.snapshot.fault = self.ours.then(|| REFUSED.into());
             return;
         }
 
@@ -451,12 +476,11 @@ impl<E: Ec> Engine<E> {
             Mode::Manual => self.ensure_fan("Manual", self.snapshot.manual_level),
             Mode::Smart => self.smart(),
         };
-        if !ok {
-            self.snapshot.fault = Some("The EC did not accept the fan level".into());
-            self.keep_fault = false;
-        } else if !self.keep_fault {
-            self.snapshot.fault = None;
-        }
+        self.snapshot.fault = if ok {
+            self.kept_fault.clone()
+        } else {
+            Some(REFUSED.into())
+        };
     }
 
     fn smart(&mut self) -> bool {
@@ -560,7 +584,12 @@ impl<E: Ec> Engine<E> {
         self.ec.write(reg::FAN_SELECT, fan)?;
         self.ec.write(reg::FAN, level)?;
         self.ec.sleep_ms(100);
-        self.ec.read(reg::FAN)
+        // One wrong byte must not look like a second fan.
+        let value = self.ec.read(reg::FAN)?;
+        if self.ec.read(reg::FAN)? != value {
+            return Err(EcFailure("readings are inconsistent".into()));
+        }
+        Ok(value)
     }
 
     fn read_sample(&mut self) -> Result<Sample, EcFailure> {
@@ -575,7 +604,10 @@ impl<E: Ec> Engine<E> {
                     .read_once()
                     .and_then(|first| Ok((first, engine.read_once()?)));
                 match pair {
-                    Ok((first, second)) if agree(&first, &second) => return Ok(second),
+                    Ok((first, second)) if agree(&first, &second) => {
+                        engine.note_second_speed(first.rpm[1], second.rpm[1]);
+                        return Ok(second);
+                    }
                     Ok(_) => {}
                     Err(e) => error = e,
                 }
@@ -623,12 +655,6 @@ impl<E: Ec> Engine<E> {
 
     fn update_snapshot(&mut self, sample: Sample) {
         self.note_second_fan(sample.fan_ctrl[1]);
-        let rpm = sample.rpm[1];
-        if rpm <= MAX_RPM && rpm != self.fan2_rpm {
-            self.fan2_rpm = rpm;
-            self.fan2_changes = self.fan2_changes.saturating_add(1);
-        }
-
         let config = &self.config;
         let snapshot = &mut self.snapshot;
         snapshot.fan_ctrl = sample.fan_ctrl[0];
@@ -945,6 +971,24 @@ mod tests {
         e.handle(Command::Suspend { suspended: false });
         assert_eq!(tick_at(&mut e, 65), [3, 3]);
         assert_eq!(e.snapshot().mode, Mode::Smart);
+    }
+
+    #[test]
+    fn sleeping_does_not_count_as_read_errors() {
+        let mut e = engine(65, "");
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        e.tick_at(start);
+        e.handle_at(Command::Suspend { suspended: true }, at(1));
+        e.tick_at(at(1));
+        e.handle_at(Command::Suspend { suspended: false }, at(30_000));
+        e.ec().broken = true;
+        (0..6).for_each(|i| e.tick_at(at(30_000 + 5 * i)));
+        assert_eq!(e.snapshot().mode, Mode::Smart);
+        e.ec().broken = false;
+        e.tick_at(at(30_035));
+        assert_eq!(e.ec().fans, [3, 3]);
+        assert_eq!(e.snapshot().fault, None);
     }
 
     #[test]

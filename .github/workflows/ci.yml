@@ -100,6 +100,9 @@ jobs:
   package:
     name: Windows package
     runs-on: windows-latest
+    env:
+      # This replaces the flags in .cargo/config.toml, so repeat them.
+      RUSTFLAGS: -D warnings -C target-feature=+crt-static
     steps:
       - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@v2
@@ -109,12 +112,19 @@ jobs:
 
       - name: Build app
         run: cargo build --release --locked
+      - name: Check that it needs no Visual C++ runtime
+        shell: pwsh
+        run: |
+          $bytes = [IO.File]::ReadAllBytes("$PWD/target/release/tpfanctrl.exe")
+          $text = [Text.Encoding]::Latin1.GetString($bytes)
+          if ($text -match '(?i)(vcruntime|msvcp)\d+[_\d]*\.dll') { throw "It needs $($Matches[0])" }
 
       - name: Package
         shell: pwsh
         run: |
           New-Item -ItemType Directory dist | Out-Null
-          Copy-Item target/release/tpfanctrl.exe, TPFanControl.ini, README.md, LICENSE, pawnio/*.bin dist
+          # Without TPFanControl.ini, so that updating cannot replace the user's. The app creates it.
+          Copy-Item target/release/tpfanctrl.exe, README.md, LICENSE, pawnio/*.bin dist
           Copy-Item pawnio/COPYING dist/LICENSE-PawnIO-modules.txt
           Copy-Item pawnio/README.md dist/README-PawnIO-modules.md
 

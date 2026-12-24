@@ -107,19 +107,26 @@ fn system_directory() -> String {
 
 /// Returns false if another instance, or the original TPFanControl, is running.
 pub fn claim_single_instance() -> bool {
-    // The original's mutex, so that the two exclude each other.
-    let name = wide("TPFanControlMutex01");
-    // SAFETY: null-terminated name. The handle is kept until the process ends.
-    let claimed = unsafe {
-        let mutex = CreateMutexW(null(), 0, name.as_ptr());
-        !mutex.is_null()
-            && matches!(
-                WaitForSingleObject(mutex, 0),
-                WAIT_OBJECT_0 | WAIT_ABANDONED
-            )
-    };
+    // The original's mutex, so that the two exclude each other. The global one is that of the
+    // original as a service, and also excludes instances of other users.
+    let names = ["TPFanControlMutex01", "Global\\TPFanControlMutex01"];
+    let claimed = names.iter().all(|name| {
+        let name = wide(name);
+        // SAFETY: null-terminated name. The handle is kept until the process ends.
+        unsafe {
+            let mutex = CreateMutexW(null(), 0, name.as_ptr());
+            !mutex.is_null()
+                && matches!(
+                    WaitForSingleObject(mutex, 0),
+                    WAIT_OBJECT_0 | WAIT_ABANDONED
+                )
+        }
+    });
     if !claimed && !tray::show_running_instance() {
-        message("TPFanControl is already running. Please exit it first.");
+        message(
+            "TPFanControl is already running, possibly as a service or for another user. \
+             Please exit it first. To remove the service, run \"fancontrol.exe -u\" as administrator.",
+        );
     }
     claimed
 }

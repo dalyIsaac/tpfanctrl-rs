@@ -19,8 +19,8 @@ driver.
 > Controlling the fan yourself can overheat your laptop. Use this at your own risk.
 
 > [!IMPORTANT]
-> This has not been run on a real ThinkPad yet. Start with `Active=0` in `TPFanControl.ini`, which
-> never changes the fan, and check that the temperatures are plausible.
+> This has not been run on a real ThinkPad yet. It starts in BIOS mode, which leaves the fan to the
+> firmware. Check that temperatures and fan speed are plausible before you choose another mode.
 
 To look around without a ThinkPad or the driver, run `tpfanctrl.exe --demo`.
 
@@ -34,7 +34,25 @@ To look around without a ThinkPad or the driver, run `tpfanctrl.exe --demo`.
 
 2. Extract the release to a folder that only administrators can write to, such as
    `C:\Program Files\tpfanctrl`. Keep the two `.bin` files next to `tpfanctrl.exe`.
-3. Start `tpfanctrl.exe`. Exit the original TPFanControl first; only one of them can run.
+3. If you have used TPFanCtrl2, exit it and remove its startup shortcut, or its service with
+   `fancontrol.exe -u`; only one of the two can run. Copy your `TPFanControl.ini` to the new folder.
+   It takes effect at once, so consider setting `Active=1` in it for the first start.
+4. Start `tpfanctrl.exe`. It asks for administrator rights, which PawnIO requires. The release is not
+   signed, so Windows may warn that the publisher is unknown. If there is no `TPFanControl.ini`, it
+   creates one.
+5. Once everything works, set `Active=2` to start in smart mode. To start at logon, run this in the
+   folder, in a terminal opened as administrator:
+
+   ```powershell
+   .\tpfanctrl.exe --install-startup --minimized
+   ```
+
+   Options given with it, such as `--minimized`, also apply at logon. Repeat it after moving the
+   folder.
+
+To update, exit the program and replace all files; the release does not contain a
+`TPFanControl.ini`. To uninstall, exit it, run `.\tpfanctrl.exe --uninstall-startup` and delete the
+folder. PawnIO is removed separately, in the Windows settings; other programs may use it, too.
 
 Fan and temperature sensors are connected to the embedded controller (EC), which only kernel code
 can access. PawnIO does that by running small signed modules, the `.bin` files, which only give
@@ -52,6 +70,14 @@ configuration*, then *Reload*. Changes to the window and process priority need a
 | `--config <file>` | Use another configuration file |
 | `--install-startup`, `--uninstall-startup` | Start at logon, through a scheduled task |
 | `--force` | Run on machines not recognised as ThinkPads |
+
+### If it does not work
+
+- The window shows what is wrong. *Try again* helps after installing PawnIO.
+- `Log2File=1` writes the log to `TPFanControl.log`, next to the program.
+- If your ThinkPad is not recognised as one, use `--force`.
+- If TPFanControl is said to be running although you cannot see it, it may run as a service. Remove
+  that with `fancontrol.exe -u`.
 
 ### Differences from TPFanCtrl2
 

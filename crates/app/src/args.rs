@@ -7,7 +7,7 @@ Usage: tpfanctrl [options]
   --minimized          Start in the notification area
   --config <file>      Use this configuration file
   --force              Run on machines that are not recognised as ThinkPads
-  --install-startup    Start automatically when you log on
+  --install-startup    Start automatically when you log on, with the other options given
   --uninstall-startup  Undo --install-startup
   --help               Show this text";
 

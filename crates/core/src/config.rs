@@ -451,7 +451,7 @@ mod tests {
     #[test]
     fn shipped_config_is_valid() {
         let config = parse(include_str!("../../../TPFanControl.ini"));
-        assert_eq!(config.active, 2);
+        assert_eq!(config.active, 1, "leaves the fan alone at first");
         assert_eq!(config.profiles.len(), 2);
         assert_eq!(config.unit, Unit::Celsius);
         assert_eq!(config.hotkeys, vec![]);

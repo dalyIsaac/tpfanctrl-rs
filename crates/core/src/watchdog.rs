@@ -738,6 +738,46 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_wrong_byte_is_not_a_second_fan() {
+        for kind in [0, 7].map(SecondFan::Constant) {
+            // Returns the number of port accesses in the cycle with the wrong byte.
+            let run = |garbled: Option<(u32, u8)>| {
+                let (mut e, world) = engine("");
+                world.lock().unwrap().second_fan = kind;
+                tick_at(&mut e, &world, 65);
+                {
+                    let mut world = world.lock().unwrap();
+                    world.accesses = 0;
+                    world.garbled = garbled;
+                }
+                tick_at(&mut e, &world, 85);
+                let accesses = world.lock().unwrap().accesses;
+                tick_at(&mut e, &world, 85);
+                assert_eq!(tick_at(&mut e, &world, 45)[0], 0, "{kind:?}, {garbled:?}");
+                assert_eq!(e.snapshot().fault, None, "{kind:?}, {garbled:?}");
+                assert!(e.shut_down(), "{kind:?}, {garbled:?}");
+                accesses
+            };
+            for access in 1..=run(None) {
+                run(Some((access, 5)));
+            }
+        }
+    }
+
+    #[test]
+    fn failing_to_hand_back_is_shown_when_only_monitoring() {
+        let (mut e, world) = engine("");
+        assert_eq!(tick_at(&mut e, &world, 45), [0, 0]);
+        world.lock().unwrap().lost_levels = u32::MAX;
+        e.handle(Command::Reload(Box::new(Config::parse("Active=0").0)));
+        tick_at(&mut e, &world, 45);
+        assert!(e.snapshot().fault.is_some());
+        world.lock().unwrap().lost_levels = 0;
+        assert_eq!(tick_at(&mut e, &world, 45), [FAN_BIOS; 2]);
+        assert_eq!(e.snapshot().fault, None);
+    }
+
     mod properties {
         use super::*;
         use crate::Command;
