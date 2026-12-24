@@ -181,6 +181,8 @@ fn run(state: State, ready: impl FnOnce(HWND)) {
             &GUID_LIDSWITCH_STATE_CHANGE,
             DEVICE_NOTIFY_WINDOW_HANDLE,
         );
+        // With Modern Standby, only programs that ask for it are told about a suspend.
+        RegisterSuspendResumeNotification(hwnd as HANDLE, DEVICE_NOTIFY_WINDOW_HANDLE);
         state.refresh(hwnd);
         ready(hwnd);
 
@@ -239,7 +241,9 @@ impl State {
             WM_POWERBROADCAST => {
                 match wparam as u32 {
                     PBT_APMSUSPEND => self.sync(Command::Suspend { suspended: true }),
-                    PBT_APMRESUMEAUTOMATIC => self.command(Command::Suspend { suspended: false }),
+                    PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND => {
+                        self.command(Command::Suspend { suspended: false })
+                    }
                     PBT_POWERSETTINGCHANGE => {
                         // SAFETY: Windows passes a valid structure with this event.
                         let setting = unsafe { &*(lparam as *const POWERBROADCAST_SETTING) };

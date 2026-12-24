@@ -43,8 +43,7 @@ access to the ports of the EC.
 ## Using it
 
 `TPFanControl.ini`, next to the program, holds the settings and explains each of them. Use *Edit
-configuration*, then *Reload*. Changes to the window, logging to CSV and process priority need a
-restart.
+configuration*, then *Reload*. Changes to the window and process priority need a restart.
 
 | Option | |
 | --- | --- |

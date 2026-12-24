@@ -146,6 +146,7 @@ impl Config {
         let mut labels = ["Smart 1".to_string(), "Smart 2".to_string()];
         let mut manual_exit = None;
         let mut icon_levels = None;
+        let mut first_temp = None;
 
         for (index, line) in text.lines().enumerate() {
             let line = line.trim_start_matches('\u{feff}').trim();
@@ -170,10 +171,15 @@ impl Config {
                 },
                 "manmodeexit" => manual_exit = Some(int()),
                 "cycle" => config.cycle_secs = unsigned().clamp(1, 60),
-                "level" | "level2" => match parse_level(value) {
-                    Ok(level) => levels[usize::from(key == "level2")].push(level),
-                    Err(message) => warn(message),
-                },
+                "level" | "level2" => {
+                    if key == "level" && first_temp.is_none() {
+                        first_temp = leading_ints(value).first().copied();
+                    }
+                    match parse_level(value) {
+                        Ok(level) => levels[usize::from(key == "level2")].push(level),
+                        Err(message) => warn(message),
+                    }
+                }
                 "menulabelsm1" => labels[0] = parse_label(value),
                 "menulabelsm2" => labels[1] = parse_label(value),
                 "lev64norm" => config.full_speed_is_normal = flag(),
@@ -232,10 +238,7 @@ impl Config {
         }
 
         let [first, second] = levels;
-        if first
-            .first()
-            .is_some_and(|l| l.temp >= FAHRENHEIT_THRESHOLD)
-        {
+        if first_temp.is_some_and(|temp| temp >= FAHRENHEIT_THRESHOLD) {
             config.unit = Unit::Fahrenheit;
         }
         let unit = config.unit;
@@ -414,6 +417,14 @@ mod tests {
     fn manual_level_must_be_meaningful() {
         let (config, warnings) = Config::parse("ManFanSpeed=8");
         assert_eq!(config.manual_level, Config::default().manual_level);
+        assert_eq!(warnings.len(), 1);
+    }
+
+    #[test]
+    fn invalid_levels_still_tell_the_unit() {
+        let (config, warnings) = Config::parse("Level=45 9\nLevel=85 7");
+        assert_eq!(config.unit, Unit::Celsius);
+        assert_eq!(config.profiles[0].levels[0].temp, 85);
         assert_eq!(warnings.len(), 1);
     }
 

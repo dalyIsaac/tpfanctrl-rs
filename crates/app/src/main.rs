@@ -8,11 +8,11 @@ mod ui;
 use std::path::PathBuf;
 use std::sync::mpsc::channel;
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use futures_channel::mpsc::unbounded;
 use tpfan_core::sim::SimEc;
-use tpfan_core::{Ec, EcFailure, config};
+use tpfan_core::{Config, Ec, EcFailure, config};
 
 use args::{Action, Args};
 use controller::{BoxedEc, Controller};
@@ -74,11 +74,13 @@ fn run(args: Args) {
     let config_path = args
         .config
         .unwrap_or_else(|| exe_dir.join(config::FILE_NAME));
-    let (config, log) = controller::load_config(&config_path).unwrap_or_else(|e| {
-        (
-            controller::default_config(),
-            vec![format!("{e}; using defaults")],
-        )
+    let (config, log) = controller::load_config(&config_path).unwrap_or_else(|error| {
+        // The file may well say that the fan is not to be touched.
+        let config = Config {
+            active: 0,
+            ..controller::default_config()
+        };
+        (config, vec![format!("{error}. Only monitoring.")])
     });
 
     platform::set_priority(config.process_priority);
@@ -119,6 +121,12 @@ fn run(args: Args) {
         }
         .run(messages);
         let _ = to_ui.unbounded_send(UiEvent::Exited);
+        // The UI cannot react if another program has closed gpui's hidden window, as `taskkill`
+        // does. The fan is back with the firmware, so nothing is lost by just ending.
+        thread::spawn(|| {
+            thread::sleep(Duration::from_secs(3));
+            std::process::exit(0);
+        });
     });
 
     ui::run(options, to_controller.clone(), ui_events);

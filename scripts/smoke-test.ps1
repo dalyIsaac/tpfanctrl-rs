@@ -108,20 +108,24 @@ try {
 
     # gpui has a window of its own that ends the process at logoff. Ours may be told later.
     foreach ($case in @(
-            @{ How = 'logoff, gpui first'; Class = 'Zed::PlatformWindow'; Message = 0x16 },
-            @{ How = 'taskkill'; Class = 'tpfanctrl-tray'; Message = 0x10 })) {
+            @{ How = 'logoff, gpui first'; Class = 'Zed::PlatformWindow' },
+            @{ How = 'taskkill' })) {
         Start-Demo
         Wait-Until 'fan is controlled' {
             (Test-Path $log) -and (Select-String -Path $log -Pattern 'Smart: fan set' -Quiet)
         }
-        $target = [Native]::FindWindow($case.Class, [NullString]::Value)
-        if ($target -eq 0) { throw "No window of class $($case.Class)" }
-        [void][Native]::SendMessage($target, $case.Message, [IntPtr]1, [IntPtr]::Zero)
+        if ($case.Class) {
+            $target = [Native]::FindWindow($case.Class, [NullString]::Value)
+            if ($target -eq 0) { throw "No window of class $($case.Class)" }
+            [void][Native]::SendMessage($target, 0x16, [IntPtr]1, [IntPtr]::Zero)
+        }
+        else { taskkill /PID $process.Id }
         Assert-CleanExit $case.How
     }
 }
 finally {
-    if (-not $process.HasExited) { $process.Kill() }
+    if (-not $process.HasExited) { $process.Kill(); $process.WaitForExit() }
+    Remove-Item $log -ErrorAction SilentlyContinue
 }
 
 function Start-Watchdog([byte]$State) {
