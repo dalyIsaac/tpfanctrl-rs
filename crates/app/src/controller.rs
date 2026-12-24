@@ -91,7 +91,7 @@ fn save_curve(path: &Path, request: &SaveCurve) -> Result<Vec<u8>, String> {
     let target = resolve(path);
     let old = fs::read(&target).map_err(|error| match error.kind() {
         std::io::ErrorKind::NotFound => {
-            format!("{} does not exist. Reload creates it.", path.display())
+            format!("{} does not exist. Put it back, or Reload to start again with the default settings.", path.display())
         }
         _ => format!("Cannot read {}: {error}", path.display()),
     })?;

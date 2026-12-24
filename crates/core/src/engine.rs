@@ -280,26 +280,27 @@ impl<E: Ec> Engine<E> {
     }
 
     /// Keeps the position on the curve if hysteresis is what keeps the fan there. Otherwise a fan
-    /// that is cooling down would stop too early.
+    /// that is cooling down would stop too early. Without hysteresis, the last temperature gives
+    /// the position. It counts even if it is a bit cooler by the next reading.
     fn move_to_new_curve(&mut self, old: &[Level]) {
         let new = &self.config.profiles[self.snapshot.profile].levels;
         if new == old {
             return;
         }
         self.curve_changed = true;
-        let from_the_bottom = self.snapshot.max_temp.and_then(|temp| {
+        let from_the_bottom = |levels| {
             smart::decide(&smart::Input {
-                levels: old,
-                temp,
+                levels,
+                temp: self.snapshot.max_temp?,
                 current: 0,
                 last: None,
                 full_speed_is_normal: self.config.full_speed_is_normal,
             })
-        });
+        };
         self.last_level = self.last_level.and_then(|last| {
             let last = old.get(last)?;
-            if from_the_bottom.is_some_and(|i| old[i].fan == last.fan) {
-                return None;
+            if from_the_bottom(old).is_some_and(|i| old[i].fan == last.fan) {
+                return from_the_bottom(new);
             }
             // Without a step for this fan level, it has probably got another one.
             let distance = |i: &usize| (new[*i].fan != last.fan, new[*i].temp.abs_diff(last.temp));
@@ -1370,6 +1371,20 @@ mod tests {
             reload(&mut e, new);
             assert_eq!(tick_at(&mut e, temp), [after; 2], "{new}");
             assert_eq!(tick_at(&mut e, temp), [after; 2], "{new}");
+        }
+    }
+
+    #[test]
+    fn the_temperature_can_fall_just_before_the_new_curve_takes_effect() {
+        let curve = "Level=50 0\nLevel=60 1\nLevel=66 2\nLevel=72 4\nLevel=80 7\n";
+        for (before, after, fan) in [(60, 59, 1), (72, 71, 4), (80, 73, 7), (72, 60, 1)] {
+            for new in ["", "Level=92 128", "Level=90 128"] {
+                let mut e = Engine::new(Fake::new(before), Config::parse(curve).0);
+                tick_at(&mut e, before);
+                tick_at(&mut e, before);
+                reload(&mut e, &format!("{curve}{new}"));
+                assert_eq!(tick_at(&mut e, after), [fan; 2], "{before} {after} {new}");
+            }
         }
     }
 

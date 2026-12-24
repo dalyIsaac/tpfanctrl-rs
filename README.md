@@ -76,10 +76,17 @@ or select one with Tab or Page Up and Page Down and move it with the arrow keys.
 chart, or use *Add step*, to add one; Delete removes the selected one. *Later when heating* and
 *Later when cooling* are `hystUp` and `hystDown`: they delay entering the step from the cooler and
 from the hotter side. Below them is where the step really starts. The window warns of curves that
-may let the laptop get too hot, but only you can decide. *Save* takes effect at once and only
-changes the `Level` lines of that profile in `TPFanControl.ini`; until then, the fan follows the old
-curve. Like *Reload*, it also applies other changes made to the file in the meantime. *Cancel* or
-Escape discards the changes, after asking once.
+may let the laptop get too hot, but only you can decide. *Save* takes effect at once if the profile
+is in use, and only changes the `Level` lines of that profile in `TPFanControl.ini`; until then, the
+fan follows the old curve. Like *Reload*, it also applies other changes made to the file in the
+meantime. *Cancel* or Escape discards the changes, after asking once. Temperatures are kept in whole
+°C, so values in °F can differ from the file by one.
+
+To edit the other profile, select it first. This also starts smart mode, but you can go back to
+*BIOS* and edit the curve there.
+
+Closing the window only hides it: the fan stays under control, and unsaved changes to a curve wait
+in the window. *Exit* ends the program and hands the fan back to the firmware.
 
 | Option | |
 | --- | --- |
