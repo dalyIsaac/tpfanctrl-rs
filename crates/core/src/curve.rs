@@ -269,7 +269,10 @@ fn warnings(levels: &[Level], unit: Unit) -> Vec<String> {
         // 64 is faster than 7, so the numbers can be compared.
         if pair[1].fan < pair[0].fan {
             let temp = unit.format(pair[1].temp);
-            warnings.push(format!("The fan gets slower at {temp}."));
+            // Going up, the engine keeps the faster level.
+            warnings.push(format!(
+                "The step at {temp} is slower than the one before, so it may be skipped."
+            ));
         }
     }
 
@@ -998,7 +1001,7 @@ mod tests {
             &[(50, 4), (85, 3), (86, 7)],
             &[
                 "The fan only runs at level 3 at 85 °C.",
-                "The fan gets slower at 85 °C.",
+                "The step at 85 °C is slower than the one before, so it may be skipped.",
             ],
         );
     }
@@ -1021,15 +1024,18 @@ mod tests {
     fn warns_about_a_fan_that_gets_slower() {
         check_warnings(
             &[(50, 3), (60, 2), (70, 7)],
-            &["The fan gets slower at 60 °C."],
+            &["The step at 60 °C is slower than the one before, so it may be skipped."],
         );
-        check_warnings(&[(50, 64), (60, 7)], &["The fan gets slower at 60 °C."]);
+        check_warnings(
+            &[(50, 64), (60, 7)],
+            &["The step at 60 °C is slower than the one before, so it may be skipped."],
+        );
         check_warnings(&[(50, 7), (60, 64)], &[]);
         check_warnings(&[(50, 0), (60, 7), (70, 7)], &[]);
         check_warnings(&[(50, BIOS), (60, 7)], &[]);
         check_warnings(
             &[(50, 7), (60, BIOS), (70, 6), (80, 7)],
-            &["The fan gets slower at 70 °C."],
+            &["The step at 70 °C is slower than the one before, so it may be skipped."],
         );
     }
 

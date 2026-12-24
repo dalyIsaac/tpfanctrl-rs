@@ -20,6 +20,8 @@ const NOTE_TIME: Duration = Duration::from_secs(8);
 
 pub struct Editor {
     draft: Draft,
+    /// Of the profile, which can disappear meanwhile.
+    name: String,
     selected: usize,
     /// One per step, so that Tab reaches each. The focused step is the selected one.
     steps: Vec<FocusHandle>,
@@ -55,9 +57,10 @@ struct Drag {
 }
 
 impl Editor {
-    fn new(draft: Draft, cx: &App) -> Self {
+    fn new(draft: Draft, name: String, cx: &App) -> Self {
         let count = draft.levels().len().max(MAX_LEVELS);
         Self {
+            name,
             selected: 0,
             steps: (0..count).map(|_| step_handle(cx)).collect(),
             range: chart::edit_range(draft.levels(), RANGE),
@@ -196,12 +199,13 @@ fn format_difference(unit: Unit, celsius: i32) -> String {
 
 impl MainView {
     pub(super) fn edit_curve(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let draft = self
-            .current
-            .as_ref()
-            .and_then(|u| Draft::new(&u.config, u.snapshot.profile));
-        if let Some(draft) = draft {
-            let editor = Editor::new(draft, cx);
+        let edited = self.current.as_ref().and_then(|u| {
+            let profile = u.snapshot.profile;
+            let name = u.config.profiles.get(profile)?.name.clone();
+            Some((Draft::new(&u.config, profile)?, name))
+        });
+        if let Some((draft, name)) = edited {
+            let editor = Editor::new(draft, name, cx);
             window.focus(&editor.steps[0], cx);
             self.hover = None;
             self.editor = Some(editor);
@@ -378,8 +382,8 @@ impl MainView {
                 let exit = editor.is_some_and(|e| e.asked == Some(Leave::Exit));
                 if let Some(editor) = editor {
                     let profile = config.profiles.get(editor.draft.profile());
-                    let name = profile.map_or("", |p| &p.name);
-                    self.show_note(format!("The curve of {name} is saved."), cx);
+                    let name = profile.map_or(&editor.name, |p| &p.name);
+                    self.show_note(format!("Saved the curve of {name}."), cx);
                 }
                 // The next update has it, too, but reading the EC first takes a moment.
                 if let Some(update) = &mut self.current {
@@ -580,7 +584,7 @@ impl MainView {
         let unit = current.map(|u| u.snapshot.unit).unwrap_or_default();
         let name = current
             .and_then(|u| u.config.profiles.get(editor.draft.profile()))
-            .map_or("", |p| &p.name);
+            .map_or(&editor.name, |p| &p.name);
         let temp = current.and_then(|u| u.snapshot.max_temp);
         let now = match temp {
             Some(temp) if !compact => format!(" (dashed: now, {})", unit.format(temp)),
@@ -597,6 +601,10 @@ impl MainView {
             .gap_2()
             .child(
                 caption_text(theme, format!("Editing the curve of {name}{now}"))
+                    .debug_selector({
+                        let text = format!("Editing the curve of {name}");
+                        move || text
+                    })
                     .flex_1()
                     .min_w_0(),
             )
@@ -893,7 +901,13 @@ impl MainView {
 
         let mut messages = vec![];
         if outdated {
-            let text = "The curve has been changed in the configuration file. Cancel to see it.";
+            let profile = editor.draft.profile();
+            let current = self.current.as_ref();
+            let text = if current.is_some_and(|u| u.config.profiles.get(profile).is_none()) {
+                "This curve is no longer in the configuration file."
+            } else {
+                "The curve has been changed in the configuration file. Cancel and edit that one."
+            };
             messages.push((theme.critical, text.into()));
         }
         messages.extend(editor.draft.problems().into_iter().map(|p| match p {
@@ -1591,7 +1605,7 @@ mod tests {
         f.update(TWO_PROFILES);
         assert_eq!(f.curve(), [(45, 0), (66, 7)], "changes are not lost");
         const NOTE: &str =
-            "The curve has been changed in the configuration file. Cancel to see it.";
+            "The curve has been changed in the configuration file. Cancel and edit that one.";
         assert!(f.shown(NOTE));
         click(&mut f.cx, "Save");
         assert!(f.messages.try_recv().is_err(), "nor is the other curve");
@@ -1631,6 +1645,8 @@ mod tests {
         assert_eq!(f.curve(), [(41, 1), (70, 7)]);
         click(&mut f.cx, "Save");
         assert!(f.messages.try_recv().is_err());
+        assert!(f.shown("Editing the curve of Cool"));
+        assert!(f.shown("This curve is no longer in the configuration file."));
     }
 
     #[gpui::test]
@@ -1783,11 +1799,11 @@ mod tests {
         let request = f.save();
         f.answer(request, Ok(TWO_PROFILES));
         // The curve of Cool is shown now, so it must be said that the other one was saved.
-        assert!(f.shown("The curve of Quiet is saved."));
+        assert!(f.shown("Saved the curve of Quiet."));
         assert!(f.shown("The fan follows the curve below."));
         f.cx.executor().advance_clock(NOTE_TIME);
         f.with(|_| {});
-        assert!(!f.shown("The curve of Quiet is saved."));
+        assert!(!f.shown("Saved the curve of Quiet."));
     }
 
     #[gpui::test]

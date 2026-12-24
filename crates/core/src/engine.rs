@@ -279,16 +279,28 @@ impl<E: Ec> Engine<E> {
         }
     }
 
-    /// Keeps the position on the curve. If a fan that is cooling down started from the bottom of the
-    /// curve, it would stop too early, as the hysteresis would be lost.
+    /// Keeps the position on the curve if hysteresis is what keeps the fan there. Otherwise a fan
+    /// that is cooling down would stop too early.
     fn move_to_new_curve(&mut self, old: &[Level]) {
         let new = &self.config.profiles[self.snapshot.profile].levels;
         if new == old {
             return;
         }
         self.curve_changed = true;
+        let from_the_bottom = self.snapshot.max_temp.and_then(|temp| {
+            smart::decide(&smart::Input {
+                levels: old,
+                temp,
+                current: 0,
+                last: None,
+                full_speed_is_normal: self.config.full_speed_is_normal,
+            })
+        });
         self.last_level = self.last_level.and_then(|last| {
             let last = old.get(last)?;
+            if from_the_bottom.is_some_and(|i| old[i].fan == last.fan) {
+                return None;
+            }
             // Without a step for this fan level, it has probably got another one.
             let distance = |i: &usize| (new[*i].fan != last.fan, new[*i].temp.abs_diff(last.temp));
             (0..new.len()).min_by_key(distance)
@@ -513,14 +525,17 @@ impl<E: Ec> Engine<E> {
             return false;
         };
         let levels = &self.config.profiles[self.snapshot.profile].levels;
-        if let (true, Some(last)) = (self.curve_changed, self.last_level) {
-            // The step that we are on may have got another fan level, which is yet to be set.
+        // If something else has changed the fan, our hysteresis must not keep it that way. On a
+        // changed curve, the fan level of the step that we are on may be yet to be set.
+        self.last_level = self.last_level.filter(|&i| {
+            levels
+                .get(i)
+                .is_some_and(|l| self.curve_changed || matches(l.fan, current))
+        });
+        if let Some(last) = self.last_level {
+            // The EC can report BIOS mode in more than one way.
             current = levels[last].fan;
         }
-        // If something else has changed the fan, our hysteresis must not keep it that way.
-        self.last_level = self
-            .last_level
-            .filter(|&i| levels.get(i).is_some_and(|l| matches(l.fan, current)));
         let decide = |last| {
             let decision = smart::decide(&smart::Input {
                 levels,
@@ -1300,12 +1315,73 @@ mod tests {
 
     #[test]
     fn reload_continues_on_the_first_curve_if_the_second_is_gone() {
-        let mut e = cooling("Level2=40 1\nLevel2=65 7");
-        e.handle(Command::SetProfile(1));
-        assert_eq!(tick_at(&mut e, 68), [7, 7]);
-        reload(&mut e, COOLING);
-        assert_eq!(e.snapshot().profile, 0);
-        assert_eq!(tick_at(&mut e, 68), [7, 7]);
+        // At 60 °C, only the second one has hysteresis that keeps the fan running.
+        for (second, temp, fan) in [
+            ("Level2=40 1\nLevel2=65 7 0 10", 60, 3),
+            ("Level2=40 1\nLevel2=65 7", 68, 0),
+        ] {
+            let mut e = cooling(second);
+            e.handle(Command::SetProfile(1));
+            assert_eq!(tick_at(&mut e, 68), [7, 7]);
+            assert_eq!(tick_at(&mut e, temp), [7, 7]);
+            reload(&mut e, COOLING);
+            assert_eq!(e.snapshot().profile, 0);
+            assert_eq!(tick_at(&mut e, temp), [fan; 2]);
+        }
+    }
+
+    #[test]
+    fn reload_starts_afresh_if_no_hysteresis_keeps_the_fan_running() {
+        for (old, temp, before, new, after) in [
+            // The nearest step is one that has never been reached.
+            (
+                "Level=50 0\nLevel=60 3\nLevel=80 7",
+                48,
+                0,
+                "Level=44 1\nLevel=55 3\nLevel=75 7",
+                1,
+            ),
+            (
+                "Level=50 0\nLevel=60 3\nLevel=80 7",
+                48,
+                0,
+                "Level=40 1\nLevel=54 5\nLevel=80 7",
+                1,
+            ),
+            // The user finds 7 too loud for this temperature.
+            (
+                "Level=50 0\nLevel=60 7",
+                67,
+                7,
+                "Level=50 0\nLevel=65 3\nLevel=85 7",
+                3,
+            ),
+            (
+                "Level=50 0\nLevel=60 128",
+                67,
+                BIOS,
+                "Level=50 0\nLevel=65 3\nLevel=85 128",
+                3,
+            ),
+        ] {
+            let mut e = Engine::new(Fake::new(temp), Config::parse(old).0);
+            assert_eq!(tick_at(&mut e, temp), [before; 2], "{old}");
+            assert_eq!(tick_at(&mut e, temp), [before; 2], "{old}");
+            reload(&mut e, new);
+            assert_eq!(tick_at(&mut e, temp), [after; 2], "{new}");
+            assert_eq!(tick_at(&mut e, temp), [after; 2], "{new}");
+        }
+    }
+
+    #[test]
+    fn a_bios_step_does_not_flap_if_the_ec_reports_other_bits() {
+        let config = "Level=50 0\nLevel=80 7\nLevel=92 128 3";
+        let mut e = Engine::new(Fake::new(95), Config::parse(config).0);
+        tick_at(&mut e, 95);
+        for temp in [94, 95, 94, 92] {
+            e.ec().fans = [0x84; 2];
+            assert_eq!(tick_at(&mut e, temp), [0x84; 2], "{temp}: nothing to do");
+        }
     }
 
     #[test]
