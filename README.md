@@ -19,8 +19,8 @@ driver.
 > Controlling the fan yourself can overheat your laptop. Use this at your own risk.
 
 > [!IMPORTANT]
-> This has not been run on a real ThinkPad yet. It starts in BIOS mode, which leaves the fan to the
-> firmware. Check that temperatures and fan speed are plausible before you choose another mode.
+> It starts in BIOS mode, which leaves the fan to the firmware. Check that temperatures and fan speed
+> are plausible before you choose another mode.
 
 To look around without a ThinkPad or the driver, run `tpfanctrl.exe --demo`.
 
@@ -160,8 +160,9 @@ for work on the UI.
 
 CI builds and tests everything on Windows, tries the PawnIO client with the real driver, and
 operates the real window and tray icon in demo mode. Each push to `main` that passes
-creates a release, such as `v0.1.57`: the version in `Cargo.toml` and the number of the CI run. A
-pushed tag like `v1.0.0` does, too.
+creates a release, such as `v0.1.57`: the version in `Cargo.toml` and the number of the CI run. It
+does not if only Markdown files have changed since the last release. A pushed tag like `v1.0.0`
+always creates one.
 
 Beyond ordinary tests, there are two kinds of checks for the parts that matter for safety:
 

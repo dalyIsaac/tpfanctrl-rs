@@ -151,7 +151,8 @@ jobs:
           name: tpfanctrl
           path: dist
 
-  # Every push to main becomes a release, once everything else has passed.
+  # Every push to main becomes a release, once everything else has passed, unless only Markdown
+  # files have changed since the last one.
   release:
     if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
     needs: [core, proofs, test, package]
@@ -160,11 +161,27 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0  # With the tags, to find the last release.
+      - name: Check for changes other than Markdown
+        id: changes
+        run: |
+          # Compare with the last release, not the last push, whose CI run may have failed.
+          if [ "$GITHUB_REF_TYPE" != tag ] &&
+            last=$(git describe --tags --abbrev=0 --match 'v*') &&
+            git diff --quiet "$last" HEAD -- . ':(exclude)*.md'; then
+            echo "Only Markdown files have changed since $last, so there is no release."
+            echo "release=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "release=true" >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/download-artifact@v8
+        if: steps.changes.outputs.release == 'true'
         with:
           name: tpfanctrl
           path: dist
       - name: Release
+        if: steps.changes.outputs.release == 'true'
         run: |
           if [ "$GITHUB_REF_TYPE" = tag ]; then
             tag=$GITHUB_REF_NAME
