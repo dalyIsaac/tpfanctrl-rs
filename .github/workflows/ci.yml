@@ -124,7 +124,7 @@ jobs:
         run: |
           New-Item -ItemType Directory dist | Out-Null
           # Without TPFanControl.ini, so that updating cannot replace the user's. The app creates it.
-          Copy-Item target/release/tpfanctrl.exe, README.md, LICENSE, pawnio/*.bin dist
+          Copy-Item target/release/tpfanctrl.exe, scripts/setup.ps1, README.md, LICENSE, pawnio/*.bin dist
           Copy-Item pawnio/COPYING dist/LICENSE-PawnIO-modules.txt
           Copy-Item pawnio/README.md dist/README-PawnIO-modules.md
 
@@ -136,6 +136,10 @@ jobs:
         run: |
           Set-ItemProperty HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize AppsUseLightTheme 0
           scripts/smoke-test.ps1 -Exe dist/tpfanctrl.exe -Screenshot dark.png
+
+      - name: Install, update and uninstall
+        shell: powershell
+        run: scripts/setup-test.ps1 -Setup dist/setup.ps1
 
       - uses: actions/upload-artifact@v7
         if: always()
