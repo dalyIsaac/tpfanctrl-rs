@@ -19,8 +19,8 @@ driver.
 > Controlling the fan yourself can overheat your laptop. Use this at your own risk.
 
 > [!IMPORTANT]
-> This has not been run on a real ThinkPad yet. It starts in BIOS mode, which leaves the fan to the
-> firmware. Check that temperatures and fan speed are plausible before you choose another mode.
+> It starts in BIOS mode, which leaves the fan to the firmware. Check that temperatures and fan speed
+> are plausible before you choose another mode.
 
 To look around without a ThinkPad or the driver, run `tpfanctrl.exe --demo`.
 
